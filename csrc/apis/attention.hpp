@@ -331,7 +331,8 @@ static torch::Tensor mqa_logits_forward(
     auto sf_kv_packed = sf_kv;
     // DeepInfer supplies contiguous [Q*H, 2] and [packed_K, 2] SF pairs.
     // Use DN-to-NZ directly for these inputs, retaining the MN-major fallback.
-    const bool row_major = return_global_indices && sf_q_view.is_contiguous() && sf_kv.is_contiguous();
+    const bool row_major = (return_global_indices || block_topk != 0) &&
+                           sf_q_view.is_contiguous() && sf_kv.is_contiguous();
     if (!row_major && (sf_q_packed.stride(0) != 1 || sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads))
         sf_q_packed = sf_q_packed.t().contiguous().t();
     if (!row_major && (sf_kv_packed.stride(0) != 1 || sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens)))
@@ -350,7 +351,7 @@ static torch::Tensor mqa_logits_forward(
                                   sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(), weights.data_ptr(),
                                   cu_seq_len_k_start.data_ptr(), cu_seq_len_k_end.data_ptr(), nullptr,
                                   logits.data_ptr(), block_topk ? candidate_blocks->data_ptr() : nullptr,
-                                  return_global_indices ? max_seqlen_k : 0, row_major);
+                                  max_seqlen_k, row_major, return_global_indices);
         return logits;
     }
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
@@ -574,12 +575,13 @@ and active core count used to prepare it.
     m.attr("mqa_topk_supports_candidates") = true;
     m.attr("mqa_topk_supports_global_indices") = true;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
-Select sequence-local token positions. Optional candidate_blocks is a separate int32
+Select sequence-local token positions padded with INT_MAX by default. Optional candidate_blocks is a separate int32
 output for ascending block IDs, padded with -1. Each block uses its maximum BF16
 score and the last nonempty block always wins. Blocks start at the query's KV start.
 For MXFP4 H32 D128 K512, return_global_indices=True adds each row's start to
 valid token IDs and pads with -1. Ties follow DeepSelect. Block IDs stay local.
 The caller must provide 0 <= start <= end <= packed_K and end-start <= max_seqlen_k.
+Dense candidate selection accepts a per-row bound of 131088 even for larger packed K.
 Global output requires max_seqlen_k <= 131072.
 )doc",
           py::arg("q"), py::arg("kv"), py::arg("weights"),

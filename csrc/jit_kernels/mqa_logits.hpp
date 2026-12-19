@@ -38,20 +38,23 @@ static void launch_mqa_candidate_topk(
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
     void* q, void* kv, void* sf_q, void* sf_kv, void* weights,
     void* ranges, void* ends_or_table, void* indices, void* tokens, void* blocks,
-    uint32_t global_row_bound = 0, bool row_major = false
+    uint32_t row_bound = 0, bool row_major = false, bool global_indices = false
 ) {
-    // Use the physical KV bound so these specializations require no device-side
-    // length readback. Cached rows need no block scores when all blocks fit.
+    // Packed requests share a KV allocation, but the selection buffers hold
+    // only one sequence per row. Output offsets do not affect that capacity.
     uint32_t kv_capacity = 0;
-    if (global_row_bound) {
-        // KV is packed across requests. Only a sequence-local position is
-        // kept in UB. The full 32-bit offset is applied when storing tokens.
-        kv_capacity = global_row_bound <= 65536 ? 65536 : 131072;
-    } else if (!page_size) {
-        if (num_kv_tokens <= 16384 && num_kv_tokens <= block_size * block_topk)
+    if (!page_size) {
+        const uint32_t limit = (global_indices || (row_bound && row_bound < num_kv_tokens))
+            ? row_bound : num_kv_tokens;
+        if (!global_indices && num_kv_tokens <= 16384 && num_kv_tokens <= block_size * block_topk)
             kv_capacity = 16384;
-        else if (num_kv_tokens <= 131072)
-            kv_capacity = num_kv_tokens <= 65536 ? 65536 : 131072;
+        else if (limit <= 65536)
+            kv_capacity = 65536;
+        else if (limit <= 131072)
+            kv_capacity = 131072;
+        else if (limit <= 131088)
+            kv_capacity = 131088;
+        // Larger local rows retain the generic path. Paged calls never enter here.
     }
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits.hpp>
@@ -60,7 +63,7 @@ static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&mqa_candidate_topk_impl<{}, {}, {}, {}, {}, {}>);
 }}
 )", config.launch_options.num_blocks.value(), page_size, block_size, kv_capacity,
-        global_row_bound ? "true" : "false", row_major ? "true" : "false");
+        global_indices ? "true" : "false", row_major ? "true" : "false");
     constexpr auto name = "mqa_candidate_topk";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code, kMQACompilerOptions);

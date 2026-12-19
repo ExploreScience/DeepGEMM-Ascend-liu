@@ -312,8 +312,11 @@ __aicore__ inline void mqa_logits_core_impl(
     using OnlineRow = mqa_online::RowFor<kWideIndices, kGlobalIndices>;
     using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
     constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(OnlineRow);
+    // Include the final partial block, then round the UB row to 256 keys.
+    // At 131088 tokens this allocates 16640 keys (8) or 8448 keys (16).
+    constexpr uint32_t kBlockWidth = kCandidateBlock ? kCandidateBlock : 1u;
     constexpr uint32_t kBlockCapacity = kBoundedDense && kCandidateBlock
-        ? kCandidateKV / (kCandidateBlock ? kCandidateBlock : 1u) : mqa_candidates::kMaxBlocks;
+        ? aligned((kCandidateKV + kBlockWidth - 1) / kBlockWidth, 256u) : mqa_candidates::kMaxBlocks;
     using CandidateRow = mqa_candidates::Row<kCandidateBlock, kBlockCapacity>;
     // Token finish waits for its MTE3 store. The block selector can then
     // reuse that scratch for its positions, including on 64-token pages.
@@ -832,7 +835,7 @@ __aicore__ inline void mqa_logits_core_impl(
                             if constexpr (kCandidateBlock || kGlobalIndices) {
                                 auto* order = token_order(local);
                                 const uint32_t total = scheduler.get_kv_token_end(desc.q_idx + r) - start;
-                                if constexpr (kGlobalIndices)
+                                if constexpr (kBoundedDense)
                                     ascendc_assert(total <= kCandidateKV, "MQA row exceeds declared bound");
                                 if (total > 4096) {
                                     // The seed is still at the front of the bank until the first
@@ -1387,14 +1390,16 @@ __aicore__ inline void run_mqa_candidate_topk(
         }
         sf_kv = reinterpret_cast<__gm__ int16_t*>(kv + kPageSize * 64);
     }
-    static_assert(kCandidateKV == 0 || kCandidateKV == 16384 || kCandidateKV == 65536 || kCandidateKV == 131072);
+    static_assert(kCandidateKV == 0 || kCandidateKV == 16384 || kCandidateKV == 65536 ||
+                  kCandidateKV == 131072 || kCandidateKV == 131088);
     constexpr bool cached = kCandidateKV == 16384;
     constexpr bool wide = !kCandidateKV || kCandidateKV > 65536;
     constexpr uint32_t rows = 4u;
     constexpr uint32_t mad_m = kCandidateKV ? 64u : 32u;
     const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
         if constexpr (kPageSize == 0)
-            return MQALogitsScheduler<rows, 512, kNumCores, true, kGlobalIndices && kCandidateBlock>(
+            return MQALogitsScheduler<rows, 512, kNumCores, true,
+                                      (kCandidateBlock != 0 && kCandidateKV > 16384)>(
                 core_id, num_q, kv_length, bounds, ends_or_table, 32);
         else
             return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true>(
