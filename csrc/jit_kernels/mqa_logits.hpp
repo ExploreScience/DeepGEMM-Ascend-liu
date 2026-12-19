@@ -236,4 +236,62 @@ static void __instantiate() {{
                 context_lens, block_table, indices, metadata, topk, max_context_len);
 }
 
+static void launch_streaming_paged_mqa_logits_topk(
+    const PagedMQALogitsDesc& desc, const PagedMQALogitsConfig& config,
+    const uint32_t& weights_stride, const uint32_t& logits_stride,
+    const uint32_t& block_table_row_stride, const uint64_t& kv_page_stride_bytes,
+    void* q, void* sf_q,
+    void* fused_kv,
+    void* weights, void* logits,
+    void* context_lens, void* block_table,
+    void* indices, void* metadata,
+    bool whole_rows, void* partials
+) {
+    // Long split-KV requests can reuse a KV tile across three queries per AIV.
+    // The device scheduler still cuts each block at the request boundary.
+    const uint32_t cores = config.launch_options.num_blocks.value();
+    const bool group_six = !whole_rows && desc.num_q_tokens >= cores && desc.num_q_tokens < 2 * cores;
+    const auto code = std::format(R"(
+#include <deep_gemm/paged_topk/kernel.hpp>
+
+using namespace deep_gemm::paged_topk_kernel;
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&paged_mqa_logits_topk_impl<
+        {}, {}, {}, {},
+        {}, {}, {},
+        {}, {},
+        {}, {}, {}, {}>);
+}}
+)",
+        desc.is_fp4 ? "true" : "false",
+        desc.num_heads,
+        desc.head_dim,
+        desc.page_size,
+        config.split_kv,
+        config.mad_m,
+        config.num_cd_stages,
+        config.num_q_stages,
+        config.num_kv_stages,
+        "false",
+        group_six ? 4608u : 5120u, whole_rows ? "true" : "false", group_six ? "true" : "false");
+    const auto name = "streaming_paged_mqa_logits_topk";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code);
+        return;
+    }
+    const auto kernel = jit->compile(name, code);
+
+    const uint32_t qk_stride = desc.is_fp4 ? desc.head_dim / 2u : desc.head_dim;
+    jit->launch(kernel, config.launch_options,
+                desc.num_q_tokens,
+                block_table_row_stride,
+                kv_page_stride_bytes,
+                gm_ptr<uint8_t>{qk_stride, reinterpret_cast<uintptr_t>(q)},
+                sf_q,
+                gm_ptr<uint8_t>{qk_stride, reinterpret_cast<uintptr_t>(fused_kv)},
+                gm_ptr<uint8_t>{weights_stride, reinterpret_cast<uintptr_t>(weights)},
+                gm_ptr<uint8_t>{logits_stride, reinterpret_cast<uintptr_t>(logits)},
+                context_lens, block_table, indices, metadata, partials);
+}
+
 } // namespace deep_gemm
