@@ -155,7 +155,8 @@ __aicore__ inline void project_and_store(
         constexpr ub_ptr<int32_t> suffix(1, Rows < 32 ? 256 : ahead ? 4096 : 8192, local.offset(1));
         constexpr ub_ptr<uint32_t> seen(1, Rows < 32 ? 8 : 8192, suffix.offset(1));
         constexpr ub_ptr<uint32_t> collision(1, 8, seen.offset(1));
-        static_assert(collision.offset(1) <= UBSizeBytes - 8 * 1024);
+        constexpr ub_ptr<uint32_t> packed_scale(1, 8, collision.offset(1));
+        static_assert(packed_scale.offset(1) <= UBSizeBytes - 8 * 1024);
         const uint64_t limit = pages * page_size;
         const uint32_t max_slot = limit < 0x80000000ull ? uint32_t(limit) : 0x80000000u;
         asc_copy_gm2ub_align(weight.ptr(), gamma, n * sizeof(bfloat16_t));
@@ -226,6 +227,75 @@ __aicore__ inline void project_and_store(
                 asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
                 asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
                 asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                // Cheap probe: are this tile's slots one consecutive run inside one page?
+                // Exits on the first mismatch, so scattered tiles pay ~2 scalar reads.
+                const uint32_t first_dest = uint32_t(local.ptr()[0]);
+                bool contiguous = true;
+                for (uint32_t i = 1; i < live; ++i) {
+                    if (uint32_t(local.ptr()[i]) != first_dest + i) {
+                        contiguous = false;
+                        break;
+                    }
+                }
+                const uint32_t first_offset = first_dest % page_size;
+                if (contiguous && live > 1 && first_offset + live <= page_size) {
+                    // Fast path: decide once, then one key DMA + 32 B scale chunks.
+                    uint32_t written = 0;
+                    for (uint32_t i = 0; i < live; ++i) {
+                        const uint32_t dest = first_dest + i;
+                        bool keep = dest < max_slot;
+                        if (keep && tail) {
+                            if constexpr (Rows < 32) {
+                                keep = seen.ptr()[i] == 0;
+                            } else if (seen.ptr()[dest & 8191u]) {
+                                if (limit <= 8192) {
+                                    keep = false;
+                                } else {
+                                    match_suffix(local.ptr() + i, suffix.ptr(), collision.ptr(), 1, tail);
+                                    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+                                    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
+                                    keep = collision.ptr()[0] == 0;
+                                }
+                            }
+                        }
+                        if (keep)
+                            written |= 1u << i;
+                    }
+                    if (written == (1u << live) - 1u) {
+                        auto page = cache + uint64_t(first_dest / page_size) * page_stride;
+                        asc_copy_ub2gm_align(page + 64ull * first_offset, data.ptr(), 1, live * 64,
+                                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                        uint32_t j = 0;
+                        while (j < live) {
+                            if (live - j >= 8 && ((first_offset + j) & 7u) == 0) {
+                                for (uint32_t t = 0; t < 8; ++t)
+                                    packed_scale.ptr()[t] = scales.ptr<uint32_t>()[(j + t) * 8];
+                                asc_copy_ub2gm_align(page + 64ull * page_size + 4ull * (first_offset + j),
+                                                     reinterpret_cast<__ubuf__ uint8_t*>(packed_scale.ptr()),
+                                                     1, 32, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                                j += 8;
+                            } else {
+                                asc_copy_ub2gm_align(page + 64ull * page_size + 4ull * (first_offset + j),
+                                                     scales.ptr() + j * 32, 1, 4,
+                                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                                ++j;
+                            }
+                        }
+                    } else {
+                        // Some row is a duplicate loser: store the survivors one by one.
+                        auto page_base = cache + uint64_t(first_dest / page_size) * page_stride;
+                        for (uint32_t i = 0; i < live; ++i) {
+                            if (!(written & (1u << i)))
+                                continue;
+                            const uint32_t offset = first_offset + i;
+                            asc_copy_ub2gm_align(page_base + 64ull * offset, data.ptr() + i * 64, 1, 64,
+                                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                            asc_copy_ub2gm_align(page_base + 64ull * page_size + 4ull * offset,
+                                                 scales.ptr() + i * 32, 1, 4,
+                                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                        }
+                    }
+                } else {
                 for (uint32_t i = 0; i < live; ++i) {
                     const uint32_t dest = uint32_t(local.ptr()[i]);
                     if (dest >= max_slot)
@@ -246,9 +316,10 @@ __aicore__ inline void project_and_store(
                     const uint32_t offset = dest % page_size;
                     auto page = cache + uint64_t(dest / page_size) * page_stride;
                     asc_copy_ub2gm_align(page + 64ull * offset, data.ptr() + i * 64, 1, 64,
-                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0, 0);
+                                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
                     asc_copy_ub2gm_align(page + 64ull * page_size + 4ull * offset, scales.ptr() + i * 32,
-                                         1, 4, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0, 0);
+                                         1, 4, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                }
                 }
                 if (row + step < tokens) {
                     asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
@@ -321,8 +392,8 @@ __aicore__ inline void run(
                 asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
                 const uint32_t offset = uint32_t(slot) % page_size;
                 auto page = cache + uint64_t(uint32_t(slot) / page_size) * page_stride;
-                asc_copy_ub2gm_align(page + 64ull * offset, data.ptr(), 1, 64, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0, 0);
-                asc_copy_ub2gm_align(page + 64ull * page_size + 4ull * offset, scales.ptr(), 1, 4, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0, 0);
+                asc_copy_ub2gm_align(page + 64ull * offset, data.ptr(), 1, 64, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                asc_copy_ub2gm_align(page + 64ull * page_size + 4ull * offset, scales.ptr(), 1, 4, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
                 asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
                 asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
             }
