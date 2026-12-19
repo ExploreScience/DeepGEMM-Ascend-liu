@@ -4,6 +4,7 @@
 #include <limits>
 
 #include <deep_gemm/layout/sparse_mqa_logits.hpp>
+#include <deep_gemm/ylx/layout/sparse_mqa_topk.hpp>
 
 #include "../jit/jit.hpp"
 #include "../utils/math.hpp"
@@ -118,6 +119,41 @@ static void __instantiate() {{
                 gm_ptr<uint8_t>{weights_stride, reinterpret_cast<uintptr_t>(weights)},
                 gm_ptr<uint8_t>{output_stride, reinterpret_cast<uintptr_t>(output)},
                 metadata, num_kv_tokens, topk ? num_q_tokens : 0u, topk, workspace);
+}
+
+static void launch_streaming_sparse_mqa_topk(
+    uint32_t num_q_tokens, uint32_t num_heads, uint32_t weights_stride,
+    void* q, void* kv, void* kv_sf, void* sf_q, void* weights,
+    void* metadata, uint32_t num_kv_tokens, uint32_t sparse_block_kv, bool is_fp4,
+    uint32_t topk, void* indices, void* partials, bool ub_rows
+) {
+    const uint32_t tasks = ub_rows ? ceil_div(num_q_tokens, layout::sparse_mqa_logits::kBlockQ) : num_q_tokens;
+    const uint32_t num_ai_cores = std::min<uint32_t>(runtime->get_num_sms(), tasks);
+    DJ_HOST_ASSERT(num_ai_cores > 0);
+    const auto code = std::format(R"(
+#include <deep_gemm/ylx/sparse_mqa_logits.hpp>
+using namespace deep_gemm;
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&ylx_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}>);
+}}
+)",
+        is_fp4 ? "true" : "false", num_heads, sparse_block_kv, !ub_rows ? sparse_topk::pool_capacity(topk) : 0,
+        "true", ub_rows ? "true" : "false");
+    const auto name = "ylx_sparse_mqa_logits_topk";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code);
+        return;
+    }
+    const auto kernel = jit->compile(name, code);
+    const uint32_t data_bytes = layout::sparse_mqa_logits::kHeadDim / (is_fp4 ? 2 : 1);
+    const auto ub_bytes = ub_rows ? sparse_topk::kRowUBBytes : sparse_topk::kUBBytes;
+    jit->launch(kernel, {.num_blocks = static_cast<int>(num_ai_cores), .num_ubuf_bytes = ub_bytes},
+                gm_ptr<uint8_t>{data_bytes, reinterpret_cast<uintptr_t>(q)},
+                gm_ptr<uint8_t>{data_bytes, reinterpret_cast<uintptr_t>(kv)},
+                kv_sf, sf_q,
+                gm_ptr<uint8_t>{weights_stride, reinterpret_cast<uintptr_t>(weights)},
+                gm_ptr<uint8_t>{topk, 0},
+                metadata, num_kv_tokens, indices, partials, num_q_tokens);
 }
 
 } // namespace deep_gemm
