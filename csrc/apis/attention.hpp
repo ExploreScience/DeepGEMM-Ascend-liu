@@ -577,6 +577,27 @@ static torch::Tensor paged_mqa_logits_forward(
                                   logits.data_ptr(), candidate_blocks->data_ptr());
         return logits;
     }
+    if constexpr (kSelect) {
+        // Stream reduced scores only for the single-output FP4 decode layout.
+        // Preserve the all-selected shortcut and the general TopK fallback.
+        if (is_fp4 && num_heads == 32 && head_dim == 128 && page_size == 64 &&
+            !use_ascend_kv_layout && topk == 512 && max_context_len > topk &&
+            block_table.size(1) * page_size >= max_context_len) {
+            const bool split_long = num_q_tokens < 2 * num_cores && max_context_len > 16384;
+            const bool whole_rows = num_q_tokens >= num_cores && !split_long;
+            config.mad_m = whole_rows && num_q_tokens <= 2 * num_cores ? num_heads : 2 * num_heads;
+            // Split owners publish BF16 keys and the two halves of logical int32 positions.
+            torch::Tensor partials;
+            if (!whole_rows)
+                partials = torch::empty({num_q_tokens, num_cores, 3, topk}, q_data.options().dtype(torch::kShort));
+            deep_gemm::launch_streaming_paged_mqa_logits_topk(
+                desc, config, weights.stride(0), logits_stride, block_table.stride(0), fused_kv_cache.stride(0),
+                q_data.data_ptr(), sf_q_view.data_ptr(), fused_kv_cache.data_ptr(), weights.data_ptr(),
+                logits.data_ptr(), context_lens.data_ptr(), block_table.data_ptr(), indices.data_ptr(),
+                schedule_meta.data_ptr(), whole_rows, partials.defined() ? partials.data_ptr() : nullptr);
+            return logits;
+        }
+    }
     deep_gemm::launch_paged_mqa_logits(desc, config, use_ascend_kv_layout,
                                        static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                        static_cast<uint32_t>(block_table.stride(0)),
