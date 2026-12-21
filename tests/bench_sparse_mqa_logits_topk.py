@@ -180,9 +180,14 @@ def main():
     if not opts.skip_edges:
         for fp4, block in ((True, 8), (False, 16)):
             run_case(13, 2803, 65, 12, block, 17, fp4, opts, edge=True)
+            # Aligned K uses streaming selection with ragged, empty and tied rows.
+            run_case(13, 2803, 65, 12, block, 16, fp4, opts, edge=True)
             # All candidates fit, even for the longest row. Exercise padding with an
             # unaligned k and an empty four-query group in the vector-only kernel.
             run_case(13, 2803, 31, 12, block, 513, fp4, opts, edge=True)
+        # Cover both the UB-resident row and split-KV plans with K=512.
+        run_case(13, 32769, 128, 32, 8, 512, True, opts, edge=True)
+        run_case(13, 32769, 2048, 32, 8, 512, True, opts, edge=True)
         run_case(13, 32769, 1024, 32, 8, 512, True, opts, edge=True)
     rows = []
     for kv in opts.kv:

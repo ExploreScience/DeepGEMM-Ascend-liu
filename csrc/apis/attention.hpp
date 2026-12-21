@@ -264,6 +264,24 @@ static torch::Tensor sparse_mqa_logits_forward(
             launch_sparse_mqa_all_indices(num_q_tokens, sparse_block_kv, topk, stride, metadata.data_ptr(), output.data_ptr());
             return output;
         }
+        // The standalone kernel writes compact rows with pitch K. Preserve the
+        // padded layout for unaligned K and the fused QW projection schedule.
+        if constexpr (std::is_same_v<Projection, std::nullptr_t>) {
+            if (stride == topk) {
+                const bool ub_rows = sparse_topk::use_ub_rows(
+                    num_q_tokens, width, num_heads, topk, is_fp4, layout.num_ai_cores, num_kv_tokens);
+                if (!ub_rows) {
+                    // Split-KV uses the metadata core count, not the number of four-row groups.
+                    const auto elements = sparse_topk::partial_elements(layout.num_ai_cores, topk);
+                    workspace = torch::empty({static_cast<int64_t>(elements)}, q_data.options().dtype(torch::kShort));
+                }
+                launch_streaming_sparse_mqa_topk(
+                    num_q_tokens, num_heads, weights.stride(0), q_data.data_ptr(), kv_data.data_ptr(),
+                    kv_sf.data_ptr(), sf_q.data_ptr(), weights.data_ptr(), metadata.data_ptr(), num_kv_tokens,
+                    sparse_block_kv, is_fp4, topk, output.data_ptr(), ub_rows ? nullptr : workspace.data_ptr(), ub_rows);
+                return output;
+            }
+        }
         if (width <= 1024)
             row_capacity = 1024;
         else if (width <= 4096)
