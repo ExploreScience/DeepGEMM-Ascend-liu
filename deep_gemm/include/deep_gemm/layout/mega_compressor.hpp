@@ -16,7 +16,15 @@ struct Args {
     uint64_t page_stride;   // Bytes between physical cmpKV pages.
     uint64_t state_stride;  // FP32 elements between ring-cache blocks.
     float eps;
-    uint32_t state_gate_first, pos64, blocks_per_token;
+    uint32_t state_gate_first, pos64;
+    uint16_t blocks_per_token, start_pos_is_cu_k;
+};
+
+// Only the KV portion is copied into the Vector cores' fixed UB record.
+static_assert(sizeof(Args) == 192);
+struct LaunchArgs {
+    Args kv;
+    uintptr_t w_index, index_out;
 };
 
 } // namespace deep_gemm::mega_compressor

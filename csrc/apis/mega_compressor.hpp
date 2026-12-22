@@ -20,7 +20,8 @@ static torch::Tensor run(
     const torch::Tensor& cos_sin_cache, const torch::Tensor& cmp_kv_cache,
     const OptionalTensor& state_block_table, const OptionalTensor& cu_seqlens,
     const OptionalTensor& seqused, const OptionalTensor& cu_compressed_seqlens,
-    uint32_t cmp_ratio, float norm_eps, bool is_neox_style) {
+    uint32_t cmp_ratio, float norm_eps, bool is_neox_style, const OptionalTensor& w_index, const OptionalTensor& index_out,
+    bool pooled_only, bool start_pos_is_cu_k, bool fixed_token_metadata, bool decode_pool_only) {
     const auto device = x.device();
     const bool meta = x.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1, "mega_compressor requires an NPU");
@@ -41,7 +42,12 @@ static torch::Tensor run(
     const auto hidden = x.size(-1);
     DJ_HOST_ASSERT(hidden > 0 && hidden <= max_index && hidden % 128 == 0);
     const auto tokens = x.numel() / hidden;
-    const auto batch = start_pos.numel();
+    // In packed Prefill C2, start_pos can carry cu_seqlens_k[B+1] instead of starts[B].
+    if (start_pos_is_cu_k) {
+        DJ_HOST_ASSERT(cmp_ratio == 2 && x.dim() == 2 && cu_seqlens &&
+                       start_pos.numel() >= 2 && !seqused);
+    }
+    const auto batch = fixed_token_metadata ? x.size(0) : start_pos.numel() - int64_t(start_pos_is_cu_k);
     DJ_HOST_ASSERT(batch < max_index && tokens <= max_index);
     if (x.dim() == 2) {
         DJ_HOST_ASSERT(cu_seqlens.has_value(), "TH input requires cu_seqlens");
@@ -53,15 +59,42 @@ static torch::Tensor run(
     check(wkv, torch::kBFloat16, {dim, hidden});
     if (wgate) check(*wgate, torch::kBFloat16, {dim, hidden});
     check(norm_weight, torch::kBFloat16, {dim});
-    check(start_pos, torch::kInt, {batch});
-    if (seqused) check(*seqused, torch::kInt, {batch});
+    if (fixed_token_metadata) {
+        DJ_HOST_ASSERT(x.dim() == 3 && batch == 16 && tokens == 96 && hidden == 5120 &&
+                       cmp_ratio == 2 && wgate && state_cache && state_block_table &&
+                       state_block_table->numel() == tokens && !cu_compressed_seqlens && seqused);
+        check(start_pos, torch::kInt, {tokens});
+        check(*seqused, torch::kBool, {tokens});
+    } else {
+        check(start_pos, torch::kInt, {batch + int64_t(start_pos_is_cu_k)});
+        if (seqused) check(*seqused, torch::kInt, {batch});
+    }
     DJ_HOST_ASSERT(cmp_ratio == 1 || (state_cache && wgate), "C2 requires gate weights and ring state");
     DJ_HOST_ASSERT(state_cache.has_value() == state_block_table.has_value());
 
-    Args a{};
+    LaunchArgs params{};
+    auto& a = params.kv;
     const auto addr = [meta](const torch::Tensor& t) -> uintptr_t {
         return meta ? 0 : reinterpret_cast<uintptr_t>(t.data_ptr());
     };
+    DJ_HOST_ASSERT(w_index.has_value() == index_out.has_value());
+    if (w_index) {
+        DJ_HOST_ASSERT(x.dim() == 2 && hidden == 5120 && tokens == 4096 && cmp_ratio == 2 &&
+                       cu_compressed_seqlens && state_cache && wgate);
+        check(*w_index, torch::kBFloat16, {32, hidden});
+        // BF16 selects fused FIX conversion. FP32 retains the original output contract.
+        DJ_HOST_ASSERT(index_out->scalar_type() == torch::kFloat || index_out->scalar_type() == torch::kBFloat16);
+        check(*index_out, index_out->scalar_type(), {tokens, 32});
+        if (!meta) {
+            for (const auto* src : {&x, &wkv, &*wgate, &*state_cache, &norm_weight, &start_pos,
+                                    &positions_c, &slot_mapping_store_ca, &cos_sin_cache, &cmp_kv_cache,
+                                    &*state_block_table, &*cu_seqlens, &*cu_compressed_seqlens, &*w_index})
+                DJ_HOST_ASSERT(!index_out->is_alias_of(*src));
+            if (seqused) DJ_HOST_ASSERT(!index_out->is_alias_of(*seqused));
+        }
+        params.w_index = addr(*w_index);
+        params.index_out = addr(*index_out);
+    }
     if (state_cache) {
         const auto& st = *state_cache;
         DJ_HOST_ASSERT(wgate && (st.dim() == 3 || st.dim() == 4));
@@ -116,10 +149,17 @@ static torch::Tensor run(
     a.wkv = addr(wkv);
     a.wgate = wgate ? addr(*wgate) : 0;
     a.scratch = addr(scratch);
-    a.gamma = addr(norm_weight);
+    // A null gamma requests pre-norm BF16 output, leaving the KV store to DeepInfer.
+    if (pooled_only || start_pos_is_cu_k) {
+        DJ_HOST_ASSERT(x.dim() == 2 && hidden == 5120 && tokens == 4096 && cmp_ratio == 2 &&
+                       cu_compressed_seqlens && state_cache && wgate && batch > 0 && batch <= 16 &&
+                       out_rows == 2048);
+    }
+    a.gamma = pooled_only ? 0 : addr(norm_weight);
     a.cu = cu_seqlens ? addr(*cu_seqlens) : 0;
     a.used = seqused ? addr(*seqused) : 0;
     a.starts = addr(start_pos);
+    a.start_pos_is_cu_k = start_pos_is_cu_k;
     a.cu_out = cu_compressed_seqlens ? addr(*cu_compressed_seqlens) : 0;
     a.positions = addr(positions_c);
     a.pos64 = positions_c.scalar_type() == torch::kLong;
@@ -147,7 +187,21 @@ static torch::Tensor run(
             cores = std::min(cores, static_cast<int>(limit / 2));
     }
     DJ_HOST_ASSERT(cores > 0, "mega_compressor requires a Cube core and two Vector cores");
-    launch(a, hidden, cmp_ratio, width, rotary_dim, is_neox_style, cores, stream);
+    if (fixed_token_metadata) {
+        DJ_HOST_ASSERT(runtime->get_npu_arch() == 3510 && cores == 32 && a.ring_size > 6 && rotary_dim == 64 && !is_neox_style &&
+                       (width == 288 || width == 528));
+        // Value 2 keeps per-token block indexing and selects raw position + validity arrays.
+        a.blocks_per_token = 2;
+    }
+    if (decode_pool_only) {
+        DJ_HOST_ASSERT(fixed_token_metadata && runtime->get_npu_arch() == 3510);
+        a.gamma = 0;
+    }
+    // The output layout is available during meta compilation even when all addresses are null.
+    const auto layout = cu_compressed_seqlens ? OutputLayout::Compressed :
+                        cu_seqlens ? OutputLayout::Ragged : OutputLayout::Fixed;
+    launch(params, hidden, cmp_ratio, width, rotary_dim, is_neox_style, cores, stream,
+           layout, index_out && index_out->scalar_type() == torch::kBFloat16);
     return output;
 }
 
@@ -160,7 +214,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("cos_sin_cache"), py::arg("cmp_kv_cache"), py::kw_only(),
           py::arg("state_block_table") = py::none(), py::arg("cu_seqlens") = py::none(),
           py::arg("seqused") = py::none(), py::arg("cu_compressed_seqlens") = py::none(),
-          py::arg("cmp_ratio") = 2, py::arg("norm_eps") = 1e-6, py::arg("is_neox_style") = false);
+          py::arg("cmp_ratio") = 2, py::arg("norm_eps") = 1e-6, py::arg("is_neox_style") = false,
+          py::arg("w_index") = py::none(), py::arg("index_out") = py::none(), py::arg("pooled_only") = false,
+          py::arg("start_pos_is_cu_k") = false, py::arg("fixed_token_metadata") = false,
+          py::arg("decode_pool_only") = false);
 }
 
 } // namespace deep_gemm::mega_compressor

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/mega_compressor_prefill.hpp>
+#include <deep_gemm/mega_compressor_common.hpp>
 
 namespace deep_gemm::mega_compressor {
 
