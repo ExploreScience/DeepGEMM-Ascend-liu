@@ -7,9 +7,14 @@ namespace deep_gemm::ipqw {
 
 // FRACTAL_NZ weights are stored as [K/C0, N/16, 16, C0], C0 = 32 bytes.
 // Describing both NZ tensors in bytes also handles BF16's 16-element C0.
-template <typename T>
-__aicore__ inline void load_nz_weight(l1_ptr<T> dst, __gm__ T* weight, uint32_t weight_rows, uint32_t first_n,
-                                      uint32_t first_k) {
+template <bool kND, uint32_t kK, typename T>
+__aicore__ inline void load_weight(l1_ptr<T> dst, __gm__ T* weight, uint32_t weight_rows, uint32_t first_n,
+                                   uint32_t first_k) {
+    if constexpr (kND) {
+        const gm_ptr<T> src(kK, reinterpret_cast<uintptr_t>(weight));
+        copy_gm_to_l1(dst, src.index(first_n, first_k), dst.shape_mn, dst.shape_k);
+        return;
+    }
     constexpr uint32_t c0 = get_frac_k<T>();
     const auto address = reinterpret_cast<uintptr_t>(weight + uint64_t(first_k) * weight_rows + first_n * c0);
     const l1_ptr<uint8_t> bytes(dst.shape_mn, dst.shape_k * sizeof(T), dst.addr);
@@ -17,12 +22,22 @@ __aicore__ inline void load_nz_weight(l1_ptr<T> dst, __gm__ T* weight, uint32_t 
                         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 1, weight_rows);
 }
 
+// The two bytes in each MX pair stay together across the DMA transpose.
+__aicore__ inline void load_pairs(l1_ptr<int16_t> dst, __gm__ int16_t* sf, uint32_t pitch,
+                                  uint32_t row, uint32_t pair, uint32_t rows) {
+    const auto addr = reinterpret_cast<uintptr_t>(sf);
+    if (pitch)
+        copy_gm_to_l1_mx(dst, gm_ptr<int16_t, Major::MN>(pitch, addr).index(row, pair), rows, dst.shape_k);
+    else
+        copy_gm_to_l1_mx(dst, gm_ptr<int16_t>(1280 / 64, addr).index(row, pair), rows, dst.shape_k);
+}
+
 // Single-head Q and W projection. Short W tiles keep all 5120 channels in L1.
 // Every vector output waits for one ready flag per AIV and returns the slot after use.
-template <bool kQ, uint32_t kM, bool kShortW = false, typename T>
+template <bool kND, bool kQ, uint32_t kM, bool kShortW = false, typename T>
 __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_sf, __gm__ int16_t* weight_sf,
                                uint32_t row, uint32_t head, uint32_t live_rows, bool first_weight,
-                               uint32_t sequence) {
+                               uint32_t sequence, uint32_t x_pitch = 0, uint32_t weight_pitch = 0) {
     constexpr uint32_t kN = kQ ? 128 : 32;
     constexpr uint32_t kK = kQ ? 1280 : 5120;
     constexpr uint32_t kWeightRows = kQ ? 32 * kN : kN;
@@ -59,13 +74,11 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
         wait(l1_free, l1);
         copy_gm_to_l1(a1[l1], input.index(row, k), live_rows, kL1K, cache);
         if (!kQ || first_weight)
-            load_nz_weight(b1[l1], weight, kWeightRows, head * kN, k);
+            load_weight<kND, kK>(b1[l1], weight, kWeightRows, head * kN, k);
         if constexpr (kQ) {
-            const gm_ptr<int16_t> sa(kScalePairs, reinterpret_cast<uintptr_t>(x_sf));
-            const gm_ptr<int16_t> sb(kScalePairs, reinterpret_cast<uintptr_t>(weight_sf));
-            copy_gm_to_l1_mx(as1, sa.index(row, 0), live_rows, kScalePairs, cache);
+            load_pairs(as1, x_sf, x_pitch, row, 0, live_rows);
             if (first_weight)
-                copy_gm_to_l1_mx(bs1, sb.index(head * kN, 0), kN, kScalePairs, cache);
+                load_pairs(bs1, weight_sf, weight_pitch, head * kN, 0, kN);
         }
         notify(l1_ready, l1);
         wait(l1_ready, l1);
@@ -108,11 +121,11 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
 // Q heads in a group share the activation and its scales in L1. The short
 // Ascend 950 schedule sends each 128-channel head to the Vector as it finishes.
 // Larger groups project adjacent heads together and send each pair with one FIX.
-template <uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
+template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
-                                             uint32_t tokens, uint32_t& sequence) {
+                                             uint32_t tokens, uint32_t& sequence, NDInputs nd) {
     constexpr uint32_t kM = 128, kK = 1280;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     // Publish each of the short core's two heads to the AIVs as soon as it is complete.
@@ -148,18 +161,16 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
             constexpr PipeEvent<PIPE_M, PIPE_MTE1> l0_free{0};
             constexpr PipeEvent<PIPE_MTE1, PIPE_M> l0_ready{0};
             const gm_ptr<float8_e4m3_t> x(kK, reinterpret_cast<uintptr_t>(qr));
-            const gm_ptr<int16_t> xs(kK / 64, reinterpret_cast<uintptr_t>(qr_sf));
-            const gm_ptr<int16_t> ws(kK / 64, reinterpret_cast<uintptr_t>(wqb_sf));
             copy_gm_to_l1(a1, x.index(row, 0), rows, kK);
-            copy_gm_to_l1_mx(as1, xs.index(row, 0), rows, kK / 64);
+            load_pairs(as1, qr_sf, nd.qr_pitch, row, 0, rows);
             notify<PIPE_MTE1, PIPE_MTE2, 2>(l1_free);
             notify<PIPE_M, PIPE_MTE1, 2>(l0_free);
             const auto prefetch = [&](uint32_t p) __aicore__ {
                 const uint32_t slot = p & 1, inner = p % kWindows * kWindow;
                 const uint32_t column = head * 128 + p / kWindows * kN;
                 wait(l1_free, slot);
-                load_nz_weight(b1[slot], wqb, 4096, column, inner);
-                copy_gm_to_l1_mx(bs1[slot], ws.index(column, inner / 64), kN, kWindow / 64);
+                load_weight<kND, kK>(b1[slot], wqb, 4096, column, inner);
+                load_pairs(bs1[slot], wqb_sf, nd.wqb_pitch, column, inner / 64, kN);
                 notify(l1_ready, slot);
             };
             prefetch(0);
@@ -219,10 +230,7 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
             constexpr ub_ptr<uint8_t> scale(kMaxRowsPerAiv, scale_pitch, packed.offset(1));
             static_assert(scale.offset(1) <= UBSizeBytes - 8 * 1024);
             if (valid) {
-                copy_gm_to_ub(sine.ptr(), sn + first * 64, valid, 64, 64 * sizeof(float));
-                copy_gm_to_ub(cosine.ptr(), cs + first * 64, valid, 64, 64 * sizeof(float));
-                asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                load_rope<kND>(sn, cs, nd, first, valid);
             }
             // One row tile can keep its RoPE tables while retiring two independent 16-head bands.
             for (uint32_t band = 0; band < kGroupHeads; band += kStoreHeads) {
@@ -233,7 +241,7 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                         auto* scores = reinterpret_cast<__ubuf__ float*>(out * kScoreSlotBytes);
 #pragma unroll
                         for (uint32_t i = 0; i < kHeadsPerProjection; ++i) {
-                            vf_finish_q<kStoreHeads>(scores + i * 128, sine.ptr(), cosine.ptr(),
+                            vf_finish_q<kStoreHeads, kND>(scores + i * 128, sine.ptr(), cosine.ptr(),
                                                      packed.ptr() + (h + i) * 64, scale.ptr() + (h + i) * 4, valid, kN);
                         }
                     }
@@ -271,12 +279,12 @@ struct StoreFloatWeights {
 };
 
 template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
-          uint32_t kStoreHeads = 16>
+          uint32_t kStoreHeads = 16, bool kND = false>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
     __gm__ uint8_t* q, __gm__ uint8_t* descale_q, __gm__ typename WeightStore::Type* w,
-    uint32_t tokens, float softmax_scale) {
+    uint32_t tokens, float softmax_scale, NDInputs nd = {}) {
     static_assert(kBlockM == 64);
     constexpr uint32_t kHeads = 32;
     constexpr uint32_t kQRows = 2 * kBlockM;
@@ -292,13 +300,14 @@ __aicore__ inline void run(
         const uint32_t slot = sequence & 1;
         if DG_IS_AIC {
             if constexpr (kQ)
-                project<true, kQRows>(qr, wqb, descale_qr, descale_wqb, start, head, rows, first_weight, sequence);
+                project<kND, true, kQRows>(qr, wqb, descale_qr, descale_wqb, start, head, rows, first_weight,
+                                           sequence, nd.qr_pitch, nd.wqb_pitch);
             else if (tokens <= 128)
-                project<false, 16, true>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
+                project<kND, false, 16, true>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
             else if (wide_w)
-                project<false, kQRows>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
+                project<kND, false, kQRows>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
             else
-                project<false, kBlockM>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
+                project<kND, false, kBlockM>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
         } else {
             const uint32_t sub = asc_get_sub_block_id();
             wait_intra_block(PIPE_V, sub, slot);
@@ -309,8 +318,8 @@ __aicore__ inline void run(
                 auto* scores = reinterpret_cast<__ubuf__ float*>(slot * 64 * 128 * sizeof(float));
                 if constexpr (kQ) {
                     const uint64_t token_head = first * kHeads + head;
-                    finish_q(scores, rope_sin + first * 64, rope_cos + first * 64, q + token_head * 64,
-                             descale_q + token_head * 4, valid);
+                    load_rope<kND>(rope_sin, rope_cos, nd, first, valid);
+                    finish_q<kND>(scores, q + token_head * 64, descale_q + token_head * 4, valid);
                 } else {
                     WeightStore::store(scores, w + first * kHeads, softmax_scale, valid);
                 }
@@ -329,17 +338,17 @@ __aicore__ inline void run(
     const bool concurrent = tokens <= kQRows && get_block_num() >= 24;
     if (concurrent) {
         if (block_idx < 16)
-            project_q_head_groups<2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
-                                     sequence);
+            project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q,
+                                         tokens, sequence, nd);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     } else if (tokens % (kQRows * get_block_num()) == 0) {
         // Whole waves of row tiles give every core a complete 32-head row tile.
-        project_q_head_groups<32, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
-                                      sequence);
+        project_q_head_groups<kND, 32, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
+                                                    descale_q, tokens, sequence, nd);
 #endif
     } else if (tokens >= 256) {
-        project_q_head_groups<16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
-                                  sequence);
+        project_q_head_groups<kND, 16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
+                                                    descale_q, tokens, sequence, nd);
     } else {
         for (uint32_t head = block_idx; head < kHeads; head += get_block_num())
             for (uint32_t start = 0; start < tokens; start += kQRows)
@@ -372,6 +381,17 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
     asc_init();
     run<kBlockM>(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, w,
                  tokens, softmax_scale);
+}
+
+template <uint32_t kBlockM>
+__global__ __mix__(1, 2) void indexer_prologue_qw_nd_impl(
+    __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
+    __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* cache, __gm__ int32_t* positions,
+    __gm__ uint8_t* q, __gm__ uint8_t* sf, __gm__ bfloat16_t* w, uint32_t tokens, float scale,
+    uint32_t qr_pitch, uint32_t wqb_pitch, uint32_t cache_rows) {
+    asc_init();
+    run<kBlockM, false, StoreBFloatWeights, 16, true>(x, qr, wqb, ww, qr_sf, wqb_sf, nullptr, nullptr, q, sf, w,
+                                                tokens, scale, {cache, positions, cache_rows, qr_pitch, wqb_pitch});
 }
 
 } // namespace deep_gemm::ipqw

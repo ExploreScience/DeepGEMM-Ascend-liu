@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
+#include <kernel_operator.h>
 
 namespace deep_gemm::ipqw {
 
@@ -95,7 +96,36 @@ __simd_callee__ inline void quantize_head(vector_float plain_channels, vector_fl
     asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(packed), even, low_64);
 }
 
-template <uint32_t HeadsPerGroup = 1>
+struct NDInputs {
+    __gm__ float* cache;
+    __gm__ int32_t* positions;
+    uint32_t cache_rows, qr_pitch, wqb_pitch;
+};
+
+template <bool kND>
+__aicore__ inline void load_rope(__gm__ float* sn, __gm__ float* cs, NDInputs nd, uint64_t first, uint32_t rows) {
+    constexpr ub_ptr<float> sine(kEpilogueRows, kRopeChannels, kSinOffset);
+    constexpr ub_ptr<float> cosine(kEpilogueRows, kRopeChannels, kCosOffset);
+    if constexpr (kND) {
+        // The expanded sine tile is unused. Stage position IDs there for scalar indexing.
+        auto* ids = reinterpret_cast<__ubuf__ int32_t*>(kSinOffset);
+        copy_gm_to_ub(ids, nd.positions + first, 1, rows, rows * sizeof(int32_t));
+        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint32_t id = ids[r];
+            const uint64_t safe = id < nd.cache_rows ? id : 0;
+            copy_gm_to_ub(cosine.ptr() + r * 64, nd.cache + safe * 64, 1, 64, 64 * sizeof(float));
+        }
+    } else {
+        copy_gm_to_ub(sine.ptr(), sn + first * 64, rows, 64, 64 * sizeof(float));
+        copy_gm_to_ub(cosine.ptr(), cs + first * 64, rows, 64, 64 * sizeof(float));
+    }
+    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+}
+
+template <uint32_t HeadsPerGroup = 1, bool kCompact = false>
 __simd_vf__ inline void vf_finish_q(__ubuf__ float* scores, __ubuf__ float* sin_table,
                                     __ubuf__ float* cos_table, __ubuf__ uint8_t* packed,
                                     __ubuf__ uint8_t* scale_bytes, uint32_t rows, uint32_t score_stride = 128) {
@@ -117,8 +147,14 @@ __simd_vf__ inline void vf_finish_q(__ubuf__ float* scores, __ubuf__ float* sin_
         vector_uint32_t paired;
         asc_loadalign(first, scores + r * score_stride);
         asc_loadalign(tail, scores + r * score_stride + 64);
-        asc_loadalign(sine, sin_table + r * 64);
-        asc_loadalign(cosine, cos_table + r * 64);
+        if constexpr (kCompact) {
+            vector_float angles;
+            asc_loadalign(angles, cos_table + r * 64);
+            asc_intlv(cosine, sine, angles, angles);
+        } else {
+            asc_loadalign(sine, sin_table + r * 64);
+            asc_loadalign(cosine, cos_table + r * 64);
+        }
         asc_gather(paired, reinterpret_cast<vector_uint32_t&>(tail), partner);
         asc_xor(paired, paired, even_sign, all);
         asc_mul(rotated, tail, cosine, all);
@@ -140,17 +176,13 @@ __simd_vf__ inline void vf_finish_w(__ubuf__ float* scores, float scale, uint32_
     }
 }
 
-__aicore__ inline void finish_q(__ubuf__ float* scores, __gm__ float* sin_table, __gm__ float* cos_table,
-                               __gm__ uint8_t* q, __gm__ uint8_t* sf, uint32_t rows) {
+template <bool kCompact>
+__aicore__ inline void finish_q(__ubuf__ float* scores, __gm__ uint8_t* q, __gm__ uint8_t* sf, uint32_t rows) {
     constexpr ub_ptr<float> sin_tile(kEpilogueRows, kRopeChannels, kSinOffset);
     constexpr ub_ptr<float> cos_tile(kEpilogueRows, kRopeChannels, kCosOffset);
     constexpr ub_ptr<uint8_t> packed(kEpilogueRows, kPackedHead, kPackedOffset);
     constexpr ub_ptr<uint8_t> scales(kEpilogueRows, kScalePitch, kScaleOffset);
-    copy_gm_to_ub(sin_tile.ptr(), sin_table, rows, kRopeChannels, kRopeChannels * sizeof(float));
-    copy_gm_to_ub(cos_tile.ptr(), cos_table, rows, kRopeChannels, kRopeChannels * sizeof(float));
-    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    vf_finish_q(scores, sin_tile.ptr(), cos_tile.ptr(), packed.ptr(), scales.ptr(), rows);
+    vf_finish_q<1, kCompact>(scores, sin_tile.ptr(), cos_tile.ptr(), packed.ptr(), scales.ptr(), rows);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
     copy_ub_to_gm(q, packed, rows, kPackedHead, kHeads * kPackedHead);
@@ -168,5 +200,38 @@ __aicore__ inline void finish_w(__ubuf__ float* scores, __gm__ float* w, float s
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
 }
+
+__simd_vf__ inline void scale_and_cast_w(__ubuf__ bfloat16_t* dst, __ubuf__ float* src, float scale, uint32_t rows) {
+    namespace reg = AscendC::Reg;
+    static constexpr reg::CastTrait trait = {reg::RegLayout::ZERO, reg::SatMode::NO_SAT,
+                                      reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+    uint32_t count = kHeads;
+    reg::MaskReg mask = reg::UpdateMask<float>(count);
+    // LoadAlign reads a full register. Even the last row fits in its 32 KiB score slot.
+    static_assert((kEpilogueRows + 1) * kHeads * sizeof(float) <= 32 * 1024);
+    for (uint32_t i = 0; i < rows; ++i) {
+        reg::RegTensor<float> value;
+        reg::RegTensor<bfloat16_t> packed;
+        reg::LoadAlign<float, reg::LoadDist::DIST_NORM>(value, src + i * kHeads);
+        reg::Muls(value, value, scale, mask);
+        reg::Cast<bfloat16_t, float, trait>(packed, value, mask);
+        reg::StoreAlign<bfloat16_t, reg::StoreDist::DIST_PACK_B32>(dst + i * kHeads, packed, mask);
+    }
+}
+
+struct StoreBFloatWeights {
+    using Type = bfloat16_t;
+    __aicore__ static inline void store(__ubuf__ float* scores, __gm__ bfloat16_t* w, float scale, uint32_t rows) {
+        // Q has retired its sine table before W runs on this AIV.
+        constexpr ub_ptr<bfloat16_t> tile(kEpilogueRows, kHeads, kSinOffset);
+        static_assert(tile.offset(1) <= kCosOffset);
+        asc_vf_call<scale_and_cast_w>(tile.ptr(), scores, scale, rows);
+        set_flags<PIPE_V, PIPE_MTE3, 1>();
+        wait_flags<PIPE_V, PIPE_MTE3, 1>();
+        copy_ub_to_gm(w, tile, rows, kHeads, kHeads * sizeof(bfloat16_t));
+        set_flags<PIPE_MTE3, PIPE_S, 1>();
+        wait_flags<PIPE_MTE3, PIPE_S, 1>();
+    }
+};
 
 } // namespace deep_gemm::ipqw

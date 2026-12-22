@@ -74,6 +74,7 @@ from ._C import (
     mega_mhc, mega_mhc_gate,
     # Attention kernels
     indexer_prologue_qw,
+    indexer_prologue_qw_nd,
     index_prolog_k,
     index_prolog,
     index_prolog_mqa_logits_topk,

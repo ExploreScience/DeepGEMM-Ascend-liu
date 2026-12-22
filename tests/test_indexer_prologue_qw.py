@@ -117,6 +117,40 @@ def test_projections(operator, t):
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('t', [96, 1, 17, 128, 129, 135, 255, 256, 268, 269, 4096])
+def test_nd_matches_external_transforms(operator, t):
+    import deep_gemm
+
+    inputs = make_inputs(t)
+    gen = torch.Generator().manual_seed(t)
+    angles = torch.randn(t + 7, 32, generator=gen)
+    cache = torch.cat((angles.cos(), angles.sin()), dim=1)
+    positions = torch.randint(len(cache), (t,), dtype=torch.int32, generator=gen)
+    positions[::7] = len(cache) - 1
+    cos, sin = cache[positions.long()].repeat_interleave(2, dim=1).chunk(2, dim=1)
+    inputs.update(rope_cos=cos, rope_sin=sin)
+    scale = -0.137
+    q, sf, w = operator(**to_device(inputs), softmax_scale=scale)
+    expected = q.view(torch.int8), sf.view(torch.int16).squeeze(-1), w.bfloat16()
+    args = {k: inputs[k].npu() for k in ('x', 'qr', 'wqb', 'ww')}
+    for key in ('descale_qr', 'descale_wqb'):
+        pairs = inputs[key].view(torch.int16).squeeze(-1)
+        if t == 17 or (t == 129 and key == 'descale_wqb'):
+            args[key] = pairs.npu()
+        else:
+            pad = 5 if t == 135 else 0
+            args[key] = torch.nn.functional.pad(pairs.T.contiguous(), (0, pad)).npu().T[:len(pairs)]
+    args.update(cos_sin_cache=cache.npu(), positions=positions.npu(), softmax_scale=scale)
+    actual = deep_gemm.indexer_prologue_qw_nd(**args)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got.cpu(), want.cpu(), rtol=0, atol=0)
+    if t == 17:
+        for changes in (dict(positions=args['positions'].long()), dict(cos_sin_cache=args['cos_sin_cache'][:, :32]),
+                        dict(descale_qr=args['descale_qr'][:, :19]), dict(wqb=to_device(inputs)['wqb'])):
+            with pytest.raises((RuntimeError, ValueError)):
+                deep_gemm.indexer_prologue_qw_nd(**{**args, **changes})
+
+
 def test_fp4_midpoints_and_empty_groups(operator):
     inputs = make_inputs(1)
     # One nonzero input selects the first column of wqb. This isolates the
