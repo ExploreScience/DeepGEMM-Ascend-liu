@@ -52,19 +52,20 @@ __simd_vf__ inline void reduce_tile(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* 
     asc_mem_bar(VST_VLD);
 }
 
-template <uint32_t Block>
+template <uint32_t Block, uint32_t Capacity = kMaxBlocks>
 struct alignas(32) Row {
-    uint16_t keys[kMaxBlocks];
+    static_assert(Capacity <= kMaxBlocks && Capacity % 256 == 0);
+    uint16_t keys[Capacity];
     uint16_t tile[kTile];
     mqa_topk::PageOrder order;  // Reused for blocks after token selection finishes.
 };
 
 // A split can straddle a sequence-local block when ks is unaligned.
 // Stage at most one 512-token tile per live row, never a whole logits matrix.
-template <uint32_t Block>
-__aicore__ inline void append(__ubuf__ Row<Block>* row, __ubuf__ bfloat16_t* line,
+template <uint32_t Block, uint32_t Capacity>
+__aicore__ inline void append(__ubuf__ Row<Block, Capacity>* row, __ubuf__ bfloat16_t* line,
                               uint32_t offset, uint32_t length, uint32_t base, uint32_t total) {
-    ascendc_assert(total <= Block * kMaxBlocks, "candidate row exceeds declared maximum");
+    ascendc_assert(total <= Block * Capacity, "candidate row exceeds declared maximum");
     // The reduction already emitted BF16 order keys for both selectors.
     // Consume a complete tile in place. Only split blocks need staging.
     if (!offset && !(base % kTile) && (length == kTile || base + length == total)) {

@@ -350,7 +350,8 @@ static torch::Tensor mqa_logits_forward(
     const torch::Tensor& cu_seq_len_k_start,
     const torch::Tensor& cu_seq_len_k_end,
     uint32_t max_seqlen_k, uint32_t topk,
-    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt, uint32_t candidate_block_size = 0
+    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt, uint32_t candidate_block_size = 0,
+    bool return_global_indices = false
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -383,6 +384,11 @@ static torch::Tensor mqa_logits_forward(
     }
     const auto block_topk = check_candidate_output(candidate_blocks, q_data, num_heads, head_dim,
                                                    max_seqlen_k, topk, candidate_block_size);
+    if (return_global_indices) {
+        DJ_HOST_ASSERT(kSelect && is_fp4 && num_heads == 32 && head_dim == 128 && topk == 512 &&
+                       max_seqlen_k <= 131072 && kv_data.size(0) <= INT32_MAX,
+                       "Global MQA indices require MXFP4 H32 D128 K512 and per-request KV length <= 131072");
+    }
     const MQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -421,9 +427,13 @@ static torch::Tensor mqa_logits_forward(
     DJ_HOST_ASSERT(sf_kv.dim() == 2 and sf_kv.size(0) == num_kv_tokens and sf_kv.size(1) == head_dim / 64);
     auto sf_q_packed = sf_q_view;
     auto sf_kv_packed = sf_kv;
-    if (sf_q_packed.stride(0) != 1 or sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads)
+    // DeepInfer supplies contiguous [Q*H, 2] and [packed_K, 2] SF pairs.
+    // Use DN-to-NZ directly for these inputs, retaining the MN-major fallback.
+    const bool row_major = (return_global_indices || block_topk != 0) &&
+                           sf_q_view.is_contiguous() && sf_kv.is_contiguous();
+    if (!row_major && (sf_q_packed.stride(0) != 1 || sf_q_packed.stride(1) != static_cast<int64_t>(num_q_tokens) * num_heads))
         sf_q_packed = sf_q_packed.t().contiguous().t();
-    if (sf_kv_packed.stride(0) != 1 or sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens))
+    if (!row_major && (sf_kv_packed.stride(0) != 1 || sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens)))
         sf_kv_packed = sf_kv_packed.t().contiguous().t();
 
     const uint32_t cols = kSelect ? topk : max_seqlen_k;
@@ -433,12 +443,13 @@ static torch::Tensor mqa_logits_forward(
     if (num_q_tokens == 0)
         return logits;
 
-    if (block_topk) {
+    if (block_topk || return_global_indices) {
         launch_mqa_candidate_topk(config, num_q_tokens, num_kv_tokens, 0, candidate_block_size, block_topk,
                                   weights.stride(0), 0, 0, q_data.data_ptr(), kv_data.data_ptr(),
                                   sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(), weights.data_ptr(),
                                   cu_seq_len_k_start.data_ptr(), cu_seq_len_k_end.data_ptr(), nullptr,
-                                  logits.data_ptr(), candidate_blocks->data_ptr());
+                                  logits.data_ptr(), block_topk ? candidate_blocks->data_ptr() : nullptr,
+                                  max_seqlen_k, row_major, return_global_indices);
         return logits;
     }
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
@@ -466,10 +477,10 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
     const torch::Tensor& cu_seq_len_k_start,
     const torch::Tensor& cu_seq_len_k_end,
     uint32_t max_seqlen_k, uint32_t topk,
-    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size
+    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size, bool return_global_indices
 ) {
     return mqa_logits_forward<true>(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k,
-                                    topk, candidate_blocks, candidate_block_size);
+                                    topk, candidate_blocks, candidate_block_size, return_global_indices);
 }
 
 static torch::Tensor get_paged_mqa_logits_metadata(
@@ -695,15 +706,22 @@ prepared by get_sparse_mqa_logits_metadata with the matching configuration.
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
           py::arg("max_seqlen_k"));
     m.attr("mqa_topk_supports_candidates") = true;
+    m.attr("mqa_topk_supports_global_indices") = true;
     m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
-Select sequence-local token positions. Optional candidate_blocks is a separate int32
+Select sequence-local token positions padded with INT_MAX by default. Optional candidate_blocks is a separate int32
 output for ascending block IDs, padded with -1. Each block uses its maximum BF16
 score and the last nonempty block always wins. Blocks start at the query's KV start.
+For MXFP4 H32 D128 K512, return_global_indices=True adds each row's start to
+valid token IDs and pads with -1. Ties follow DeepSelect. Block IDs stay local.
+The caller must provide 0 <= start <= end <= packed_K and end-start <= max_seqlen_k.
+Dense candidate selection accepts a per-row bound of 131088 even for larger packed K.
+Global output requires max_seqlen_k <= 131072.
 )doc",
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
           py::arg("max_seqlen_k"), py::arg("topk"),
-          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0);
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("return_global_indices") = false);
     m.def("get_paged_mqa_logits_metadata", get_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("num_heads"), py::arg("indices"));
     m.def("fp8_fp4_paged_mqa_logits", fp8_fp4_paged_mqa_logits,
@@ -716,8 +734,8 @@ Return the logical KV token positions of the largest BF16 paged MQA logits.
 
 Inputs and schedule metadata follow fp8_fp4_paged_mqa_logits. Each context length
 must be in [0, max_context_len] and its logical pages must map to valid cache pages.
-The int32 result has shape [Q, topk] with indices in ascending order. Ties at the
-cutoff favor earlier logical positions. Positions beyond the valid count contain
+The int32 result has shape [Q, topk] with indices in ascending order. For candidate output, ties follow DeepSelect page order.
+For token-only output, ties favor earlier logical positions. Positions beyond the valid count contain
 2147483647. Supports 1 <= topk <= 4096, non-NaN scores and sorted_index=True.
 Optional candidate_blocks follows the same block selection rules as dense MQA.
 )doc",    py::arg("q"), py::arg("kv_cache"), py::arg("weights"),

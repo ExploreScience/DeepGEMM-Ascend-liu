@@ -5,7 +5,7 @@
 namespace deep_gemm {
 
 template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kNumCores,
-          bool kCacheBounds = false>
+          bool kCacheBounds = false, bool kSplitTail = false>
 struct MQALogitsScheduler {
     uint32_t current_q_block_idx;
     uint32_t num_q_blocks;
@@ -17,6 +17,7 @@ struct MQALogitsScheduler {
     __gm__ uint32_t* cu_seq_len_k_start;
     __gm__ uint32_t* cu_seq_len_k_end;
     uint32_t num_heads;
+    uint32_t tail_block;
 
     __aicore__ MQALogitsScheduler(
         uint32_t core_id, uint32_t num_q_tokens, uint32_t num_kv_tokens,
@@ -29,21 +30,41 @@ struct MQALogitsScheduler {
         num_kv_tokens(num_kv_tokens),
         cu_seq_len_k_start(cu_seq_len_k_start),
         cu_seq_len_k_end(cu_seq_len_k_end),
-        num_heads(num_heads) {}
+        num_heads(num_heads) {
+        if constexpr (kSplitTail) {
+            // A small packed tail often straddles two requests. Avoid scanning
+            // their combined KV range on one core when a wave can fit all rows.
+            constexpr uint32_t wave = kNumCores * kNumQTokensPerBlock;
+            const uint32_t tail = num_q_tokens % wave;
+            tail_block = num_q_blocks;
+            if (tail && tail <= kNumCores) {
+                tail_block = num_q_tokens / wave * kNumCores;
+                num_q_blocks = tail_block + tail;
+            }
+        }
+    }
 
     __aicore__ bool next_q_block(uint32_t& q_block_idx, uint32_t& kv_token_base, uint32_t& num_kv_splits) {
-        if (current_q_block_idx >= num_q_blocks)
-            return false;
-
         // TODO: Consider metadata-based partitioning by issued MAD/FIX work for uneven CP KV ranges.
         q_block_idx = current_q_block_idx;
+        if constexpr (kSplitTail) {
+            // Distribute the short wave away from the first cores, which
+            // frequently process the preceding request boundary.
+            if (q_block_idx >= tail_block && tail_block != num_q_blocks) {
+                const uint32_t wave_base = q_block_idx / kNumCores * kNumCores;
+                q_block_idx = wave_base + (q_block_idx + kNumCores / 2) % kNumCores;
+            }
+        }
+        if (q_block_idx >= num_q_blocks)
+            return false;
         current_q_block_idx += kNumCores;
 
         uint32_t start = 0xffffffffu;
         uint32_t end = 0;
         uint32_t largest_start = 0, smallest_end = 0xffffffffu;
-        const uint32_t q_base = q_block_idx * kNumQTokensPerBlock;
-        for (uint32_t q_idx = 0; q_idx < kNumQTokensPerBlock; ++q_idx) {
+        const uint32_t q_base = get_q_base(q_block_idx);
+        const uint32_t rows = kSplitTail ? get_num_q_tokens_in_block(q_block_idx) : kNumQTokensPerBlock;
+        for (uint32_t q_idx = 0; q_idx < rows; ++q_idx) {
             const uint32_t row_idx = min(q_base + q_idx, num_q_tokens - 1);
             const uint32_t row_start = min(cu_seq_len_k_start[row_idx], num_kv_tokens);
             const uint32_t row_end = min(cu_seq_len_k_end[row_idx], num_kv_tokens);
@@ -65,9 +86,15 @@ struct MQALogitsScheduler {
     }
 
     __aicore__ uint32_t get_q_base(uint32_t q_block_idx) const {
+        if constexpr (kSplitTail)
+            if (q_block_idx >= tail_block)
+                return tail_block * kNumQTokensPerBlock + q_block_idx - tail_block;
         return q_block_idx * kNumQTokensPerBlock;
     }
     __aicore__ uint32_t get_num_q_tokens_in_block(uint32_t q_block_idx) const {
+        if constexpr (kSplitTail)
+            if (q_block_idx >= tail_block)
+                return 1u;
         return min(kNumQTokensPerBlock, num_q_tokens - get_q_base(q_block_idx));
     }
     // KV token bounds use global query indices.
