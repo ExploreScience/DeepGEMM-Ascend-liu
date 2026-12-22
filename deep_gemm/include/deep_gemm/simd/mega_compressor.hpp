@@ -18,6 +18,14 @@ constexpr uint32_t kWarpsPerVector = kEpilogueThreads / kWarpSize;
 constexpr uint32_t kHeadDim = 512;
 constexpr uint32_t kChunks = kHeadDim / kWarpSize;
 
+// Both scalar dispatch and SIMT use the full query length, never the compressed length.
+__simt_callee__ __aicore__ inline int32_t request_start(__ubuf__ const Args* a, uint32_t b) {
+    const auto k = reinterpret_cast<__gm__ const int32_t*>(a->starts);
+    if (!a->start_pos_is_cu_k) return k[b];
+    const auto q = reinterpret_cast<__gm__ const int32_t*>(a->cu);
+    return (k[b + 1] - k[b]) - (q[b + 1] - q[b]);
+}
+
 using FourFloats = float __attribute__((ext_vector_type(4), may_alias));
 
 __simt_callee__ __aicore__ inline FourFloats unpack_bf16_quad(uint64_t bits) {
@@ -65,126 +73,6 @@ __simt_callee__ __aicore__ inline float positive_e4m3_value(uint32_t code) {
 }
 
 template <uint32_t RecordBytes>
-__simt_callee__ __aicore__ inline void write_quantized_quad(
-    __gm__ uint8_t* record, uint32_t column, FourFloats value) {
-    constexpr uint32_t group = RecordBytes == 288 ? 16 : 32;
-    float amax = fmaxf(fmaxf(fabsf(value[0]), fabsf(value[1])), fmaxf(fabsf(value[2]), fabsf(value[3])));
-    #pragma unroll
-    for (uint32_t d = group / 8; d; d /= 2)
-        amax = fmaxf(amax, asc_shfl_xor(amax, d));
-    if constexpr (RecordBytes == 288) {
-        const float scale = fminf(fmaxf(amax, 6.f / 512.f) * (1.f / 6.f), 448.f);
-        const uint32_t code = __asc_cvt_float_to_fp8(scale, __ASC_SATFINITE, __ASC_E4M3);
-        const float inv = 1.f / positive_e4m3_value(code);
-        const uint32_t lo = fp4_pair(value[0] * inv, value[1] * inv);
-        const uint32_t hi = fp4_pair(value[2] * inv, value[3] * inv);
-        reinterpret_cast<__gm__ uint16_t*>(record)[column / 4] = static_cast<uint16_t>(lo | (hi << 8));
-        if (column % group == 0)
-            record[256 + column / group] = static_cast<uint8_t>(code);
-    } else {
-        const float scale = fmaxf(amax, 1.e-4f) * (1.f / 448.f);
-        const uint32_t code = ((__float_as_uint(scale) - 1) >> 23) + 1;
-        const float inv = __uint_as_float((254u - code) << 23);
-        const uint32_t lo = __asc_cvt_float2_to_fp8x2(float2{value[0] * inv, value[1] * inv},
-                                                       __ASC_SATFINITE, __ASC_E4M3);
-        const uint32_t hi = __asc_cvt_float2_to_fp8x2(float2{value[2] * inv, value[3] * inv},
-                                                       __ASC_SATFINITE, __ASC_E4M3);
-        reinterpret_cast<__gm__ uint32_t*>(record)[column / 4] = lo | (hi << 16);
-        if (column % group == 0)
-            record[512 + column / group] = static_cast<uint8_t>(code);
-    }
-}
-
-// Each lane owns four adjacent features, so one warp covers 128 columns per
-// stripe. Projection, BF16 output and cache payload use naturally aligned GM accesses.
-template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool PackedOwner = false>
-__simt_callee__ __aicore__ inline void process_prefill_row(
-    __ubuf__ const Args* a, uint32_t row, __gm__ const float* current,
-    __gm__ const float* prev_kv, __gm__ const float* prev_gate,
-    __ubuf__ const uint64_t* owner_quads = nullptr, uint32_t owner_stripe = 0) {
-    constexpr uint32_t columns_per_warp = kWarpSize * 4;
-    constexpr uint32_t stripes = kHeadDim / columns_per_warp;
-    const uint32_t lane = threadIdx.x % kWarpSize;
-    FourFloats values[stripes];
-    float sum = 0.f;
-    #pragma unroll
-    for (uint32_t i = 0; i < stripes; ++i) {
-        const uint32_t q = i * kWarpSize + lane;
-        if constexpr (PackedOwner) {
-            static_assert(Ratio == 1);
-            const auto remote = reinterpret_cast<__gm__ const uint64_t*>(current);
-            const uint64_t bits = i == owner_stripe ? owner_quads[lane] : remote[q];
-            values[i] = unpack_bf16_quad(bits);
-        } else {
-            FourFloats x = reinterpret_cast<__gm__ const FourFloats*>(current)[q];
-            if constexpr (Ratio == 2) {
-                const FourFloats p = reinterpret_cast<__gm__ const FourFloats*>(prev_kv)[q];
-                const FourFloats g0 = reinterpret_cast<__gm__ const FourFloats*>(prev_gate)[q];
-                const FourFloats g1 = reinterpret_cast<__gm__ const FourFloats*>(current + kHeadDim)[q];
-                #pragma unroll
-                for (uint32_t j = 0; j < 4; ++j) {
-                    // The maximal score has weight exp(0)=1; evaluate only the other exponential.
-                    const float weight = expf(-fabsf(g0[j] - g1[j]));
-                    const bool first_max = g0[j] >= g1[j];
-                    const float peak = fmaxf(g0[j], g1[j]);
-                    const float peak_weight = 1.f + (peak - peak);
-                    const float w0 = first_max ? peak_weight : weight;
-                    const float w1 = first_max ? weight : peak_weight;
-                    x[j] = fmaf(x[j], w1, p[j] * w0) * (1.f / (w0 + w1));
-                }
-            }
-            values[i] = unpack_bf16_quad(pack_bf16_quad(x));
-        }
-        #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j)
-            sum = fmaf(values[i][j], values[i][j], sum);
-    }
-    #pragma unroll
-    for (uint32_t d = kWarpSize / 2; d; d /= 2)
-        sum += asc_shfl_xor(sum, d);
-    const float rstd = 1.f / sqrtf(sum * (1.f / kHeadDim) + a->eps);
-    const auto gamma = reinterpret_cast<__gm__ const uint64_t*>(a->gamma);
-    const auto out = reinterpret_cast<__gm__ uint64_t*>(a->out) + uint64_t(row) * (kHeadDim / 4);
-    #pragma unroll
-    for (uint32_t i = 0; i < stripes; ++i) {
-        const uint32_t q = i * kWarpSize + lane;
-        const FourFloats w = unpack_bf16_quad(gamma[q]);
-        const uint64_t bits = pack_bf16_quad((values[i] * rstd) * w);
-        out[q] = bits;
-        values[i] = unpack_bf16_quad(bits);
-    }
-    const int32_t slot = reinterpret_cast<__gm__ const int32_t*>(a->slots)[row];
-    if (slot < 0 || uint64_t(slot) >= uint64_t(a->pages) * a->page_size)
-        return;
-    const int64_t pos = a->pos64 ? reinterpret_cast<__gm__ const int64_t*>(a->positions)[row]
-                                 : reinterpret_cast<__gm__ const int32_t*>(a->positions)[row];
-    if (pos < 0 || uint64_t(pos) >= a->trig_rows)
-        return;
-    const auto trig = reinterpret_cast<__gm__ const float*>(a->trig) + uint64_t(pos) * RotaryDim;
-    auto record = reinterpret_cast<__gm__ uint8_t*>(a->cache)
-                + uint64_t(slot / a->page_size) * a->page_stride
-                + uint64_t(slot % a->page_size) * RecordBytes;
-    #pragma unroll
-    for (uint32_t i = 0; i < stripes; ++i) {
-        const uint32_t c = i * columns_per_warp + lane * 4;
-        FourFloats v = values[i];
-        if (c >= kHeadDim - RotaryDim) {
-            const uint32_t rel = c - (kHeadDim - RotaryDim);
-            #pragma unroll
-            for (uint32_t j = 0; j < 4; ++j) {
-                const uint32_t angle = Neox ? (rel + j) % (RotaryDim / 2) : (rel + j) / 2;
-                const bool high = Neox ? rel >= RotaryDim / 2 : (j & 1) != 0;
-                const float partner = Neox ? asc_shfl_xor(values[i][j], RotaryDim / 8) : values[i][j ^ 1u];
-                const float co = trig[angle], si = trig[angle + RotaryDim / 2];
-                v[j] = high ? fmaf(partner, si, values[i][j] * co) : fmaf(values[i][j], co, -partner * si);
-            }
-            v = unpack_bf16_quad(pack_bf16_quad(v));
-        }
-        write_quantized_quad<RecordBytes>(record, c, v);
-    }
-}
-
-template <uint32_t RecordBytes>
 __simt_callee__ __aicore__ inline void write_quantized_chunk(
     __gm__ uint8_t* record, uint32_t column, float value) {
     static_assert(RecordBytes == 288 || RecordBytes == 528);
@@ -214,10 +102,12 @@ __simt_callee__ __aicore__ inline void write_quantized_chunk(
     }
 }
 
-template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
+template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, typename Input = float,
+          bool Owned = false>
 __simt_callee__ __aicore__ inline void process_row(
-    __ubuf__ const Args* a, uint32_t out_row, __gm__ const float* current,
-    __gm__ const float* prev_kv, __gm__ const float* prev_gate) {
+    __ubuf__ const Args* a, uint32_t out_row, __gm__ const Input* current,
+    __gm__ const float* prev_kv, __gm__ const float* prev_gate,
+    __ubuf__ const bfloat16_t* local = nullptr, uint32_t stripe = 0) {
     const uint32_t lane = threadIdx.x % kWarpSize;
     const auto gamma = reinterpret_cast<__gm__ const bfloat16_t*>(a->gamma);
     const auto out = reinterpret_cast<__gm__ bfloat16_t*>(a->out) + uint64_t(out_row) * kHeadDim;
@@ -226,7 +116,20 @@ __simt_callee__ __aicore__ inline void process_row(
     #pragma unroll
     for (uint32_t i = 0; i < kChunks; ++i) {
         const uint32_t c = kWarpSize * i + lane;
-        float pooled = current[c];
+        // Keep lane + 32*i and the original FP32 reduction order for both scratch formats.
+        float pooled;
+        if constexpr (sizeof(Input) == sizeof(bfloat16_t)) {
+            static_assert(Ratio == 1);
+            if constexpr (Owned) {
+                constexpr uint32_t width = kHeadDim / 4;
+                pooled = c / width == stripe ? __bfloat162float(local[c % width])
+                                             : __bfloat162float(current[c]);
+            } else {
+                pooled = __bfloat162float(current[c]);
+            }
+        } else {
+            pooled = current[c];
+        }
         if constexpr (Ratio == 2) {
             const float gate0 = prev_gate[c], gate1 = current[kHeadDim + c];
             const float peak = fmaxf(gate0, gate1);
@@ -235,6 +138,12 @@ __simt_callee__ __aicore__ inline void process_row(
         }
         values[i] = __bfloat162float(__float2bfloat16_rn(pooled));
         sum = fmaf(values[i], values[i], sum);
+    }
+    if (!a->gamma) {
+        #pragma unroll
+        for (uint32_t i = 0; i < kChunks; ++i)
+            out[kWarpSize * i + lane] = __float2bfloat16_rn(values[i]);
+        return;
     }
     #pragma unroll
     for (uint32_t delta = kWarpSize / 2; delta > 0; delta /= 2)
@@ -280,130 +189,18 @@ __simt_callee__ __aicore__ inline void process_row(
     }
 }
 
-// Short decode has at most four completed rows. Cooperating warps divide each
-// D512 row rather than leaving seven of the eight warps idle for Bx1 decode.
+// Phase-specific definitions come from the respective JIT entry. Per-token
+// output may use short Decode, whereas compressed output uses compact shards.
 template <uint32_t Warps, uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
 __simt_callee__ __aicore__ inline void short_decode(
     __ubuf__ const Args* a, uint32_t begin, uint32_t length, uint32_t used, uint32_t start,
-    __gm__ const float* scratch, __gm__ const float* ring, uint32_t kv_offset) {
-    static_assert(Warps == 2 || Warps == 8);
-    static_assert(sizeof(Args) % 32 == 0 && sizeof(Args) + kWarpsPerVector * sizeof(float) <= 256);
-    const uint32_t warp = threadIdx.x / kWarpSize, lane = threadIdx.x % kWarpSize;
-    const uint32_t first = Ratio - 1 - start % Ratio;
-    const auto out = reinterpret_cast<__gm__ bfloat16_t*>(a->out);
-    for (uint32_t j = warp; j < length; j += kWarpsPerVector) {
-        if (j >= used || j % Ratio != first) {
-            auto dst = out + uint64_t(begin + j) * kHeadDim;
-            #pragma unroll
-            for (uint32_t i = 0; i < kChunks; ++i)
-                dst[i * kWarpSize + lane] = __float2bfloat16_rn(0.f);
-        }
-    }
-    if (used <= first)
-        return;
-    const uint32_t t = first + (warp / Warps) * Ratio;
-    const bool live = t < used;
-    const uint32_t row = begin + t;
-    const uint32_t team_warp = warp % Warps;
-    const auto gamma = reinterpret_cast<__gm__ const bfloat16_t*>(a->gamma);
-    __gm__ const float* prev_kv = nullptr;
-    __gm__ const float* prev_gate = nullptr;
-    if constexpr (Ratio == 2) {
-        if (live && t == 0) {
-            const auto previous = ring + uint64_t((start - 1) % a->ring_size) * (2 * kHeadDim);
-            prev_kv = previous + kv_offset;
-            prev_gate = previous + (kHeadDim - kv_offset);
-        } else if (live) {
-            prev_kv = scratch + uint64_t(row - 1) * (2 * kHeadDim);
-            prev_gate = prev_kv + kHeadDim;
-        }
-    }
-    constexpr uint32_t pairs = kHeadDim / (2 * kWarpSize * Warps);
-    uint32_t columns[2 * pairs];
-    float values[2 * pairs];
-    float sum = 0.f;
-    #pragma unroll
-    for (uint32_t i = 0; i < pairs; ++i) {
-        const uint32_t pair = i * Warps + team_warp;
-        uint32_t lo = 2 * kWarpSize * pair + lane, hi = lo + kWarpSize;
-        if constexpr (Neox && RotaryDim == 128) {
-            // The last two warps each own both halves of 32 rotary pairs.
-            if (pair >= 6) {
-                lo = (kHeadDim - RotaryDim) + (pair - 6) * kWarpSize + lane;
-                hi = lo + RotaryDim / 2;
-            }
-        }
-        columns[2*i] = lo;
-        columns[2*i+1] = hi;
-        if (live) {
-            const auto curr = scratch + uint64_t(row) * (2 * kHeadDim);
-            #pragma unroll
-            for (uint32_t h = 0; h < 2; ++h) {
-                const uint32_t c = columns[2*i+h];
-                float pooled = curr[c];
-                if constexpr (Ratio == 2) {
-                    const float g0 = prev_gate[c], g1 = curr[kHeadDim + c];
-                    const float peak = fmaxf(g0, g1);
-                    const float w0 = expf(g0 - peak), w1 = expf(g1 - peak);
-                    pooled = fmaf(curr[c], w1, prev_kv[c] * w0) * (1.f / (w0 + w1));
-                }
-                const float value = __bfloat162float(__float2bfloat16_rn(pooled));
-                values[2*i+h] = value;
-                sum = fmaf(value, value, sum);
-            }
-        }
-    }
-    #pragma unroll
-    for (uint32_t d = kWarpSize / 2; d; d /= 2)
-        sum += asc_shfl_xor(sum, d);
-    // Every warp participates in the block barrier, including an unused team.
-    const auto partial = reinterpret_cast<__ubuf__ volatile float*>(sizeof(Args));
-    if (lane == 0)
-        partial[warp] = sum;
-    asc_syncthreads();
-    if (!live)
-        return;
-    sum = lane < Warps ? partial[(warp - team_warp) + lane] : 0.f;
-    #pragma unroll
-    for (uint32_t d = Warps / 2; d; d /= 2)
-        sum += asc_shfl_xor(sum, d);
-    const float rstd = 1.f / sqrtf(asc_shfl(sum, 0) * (1.f / kHeadDim) + a->eps);
-    #pragma unroll
-    for (uint32_t i = 0; i < 2*pairs; ++i) {
-        const uint32_t c = columns[i];
-        const auto normalized = __float2bfloat16_rn((values[i] * rstd) * __bfloat162float(gamma[c]));
-        out[uint64_t(row) * kHeadDim + c] = normalized;
-        values[i] = __bfloat162float(normalized);
-    }
-    const int32_t slot = reinterpret_cast<__gm__ const int32_t*>(a->slots)[row];
-    if (slot < 0 || uint64_t(slot) >= uint64_t(a->pages) * a->page_size)
-        return;
-    const int64_t pos = a->pos64 ? reinterpret_cast<__gm__ const int64_t*>(a->positions)[row]
-                                 : reinterpret_cast<__gm__ const int32_t*>(a->positions)[row];
-    if (pos < 0 || uint64_t(pos) >= a->trig_rows)
-        return;
-    const auto trig = reinterpret_cast<__gm__ const float*>(a->trig) + uint64_t(pos) * RotaryDim;
-    auto record = reinterpret_cast<__gm__ uint8_t*>(a->cache)
-                + uint64_t(slot / a->page_size) * a->page_stride
-                + uint64_t(slot % a->page_size) * RecordBytes;
-    #pragma unroll
-    for (uint32_t i = 0; i < 2*pairs; ++i) {
-        const uint32_t c = columns[i];
-        float value = values[i];
-        if (c >= kHeadDim - RotaryDim) {
-            const uint32_t rel = c - (kHeadDim - RotaryDim);
-            const bool high = Neox ? rel >= RotaryDim / 2 : (rel & 1) != 0;
-            const uint32_t angle = Neox ? rel % (RotaryDim / 2) : rel / 2;
-            const float partner = Neox ? values[i ^ 1u] : asc_shfl_xor(value, 1);
-            const float co = trig[angle], si = trig[angle + RotaryDim / 2];
-            value = high ? fmaf(partner, si, value * co) : fmaf(value, co, -partner * si);
-            value = __bfloat162float(__float2bfloat16_rn(value));
-        }
-        write_quantized_chunk<RecordBytes>(record, c, value);
-    }
-}
+    __gm__ const float* scratch, __gm__ const float* ring, uint32_t kv_offset);
 
-template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
+template <uint32_t Ratio>
+__simt_callee__ __aicore__ inline void partition_prefill(
+    __ubuf__ const Args* a, uint32_t& first_request, uint32_t num_vectors, uint32_t& shard, uint32_t& shards);
+
+template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool Compact = false>
 __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void epilogue_vf(
     __ubuf__ const Args* a, uint32_t first_request, uint32_t num_vectors,
     uint32_t shard, uint32_t shards) {
@@ -412,6 +209,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void epilogue_
     const auto scratch = reinterpret_cast<__gm__ const float*>(a->scratch);
     const auto cu = reinterpret_cast<__gm__ const int32_t*>(a->cu);
     const auto cu_out = reinterpret_cast<__gm__ const int32_t*>(a->cu_out);
+    if constexpr (Compact && Ratio == 2)
+        partition_prefill<Ratio>(a, first_request, num_vectors, shard, shards);
     for (uint32_t b = first_request; b < a->batch; b += num_vectors) {
         const uint32_t begin = cu ? uint32_t(cu[b]) : b * (a->tokens / a->batch);
         const uint32_t end = cu ? uint32_t(cu[b + 1]) : (b + 1) * (a->tokens / a->batch);
@@ -420,7 +219,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void epilogue_
         if (end < begin || end > a->tokens || out_end < out_begin || out_end > a->out_rows)
             continue;
         const uint32_t used = a->used ? uint32_t(reinterpret_cast<__gm__ const int32_t*>(a->used)[b]) : end - begin;
-        const int32_t start0 = reinterpret_cast<__gm__ const int32_t*>(a->starts)[b];
+        const int32_t start0 = request_start(a, b);
         if (used > end - begin || start0 < 0)
             continue;
         const uint32_t start = uint32_t(start0);
@@ -434,19 +233,24 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void epilogue_
             ring = reinterpret_cast<__gm__ float*>(a->state) + uint64_t(block) * a->state_stride;
         }
         const uint32_t kv_offset = a->state_gate_first ? kHeadDim : 0;
-        const uint32_t groups = (start % Ratio + used) / Ratio;
-        if (!cu_out && end - begin <= 8 && groups <= 4) {
-            if (groups <= 1)
-                short_decode<8, Ratio, RecordBytes, RotaryDim, Neox>(
-                    a, begin, end - begin, used, start, scratch, ring, kv_offset);
-            else
-                short_decode<2, Ratio, RecordBytes, RotaryDim, Neox>(
-                    a, begin, end - begin, used, start, scratch, ring, kv_offset);
-            // Protect the shared warp sums if the same vector takes another request.
-            // With a ring, the publication barrier below already serves this purpose.
-            if (!ring && b + num_vectors < a->batch)
-                asc_syncthreads();
-        } else for (uint32_t j = shard * kWarpsPerVector + warp; j < out_end - out_begin;
+        bool handled = false;
+        if constexpr (!Compact) {
+            const uint32_t groups = (start % Ratio + used) / Ratio;
+            if (!cu_out && end - begin <= 8 && groups <= 4) {
+                if (groups <= 1)
+                    short_decode<8, Ratio, RecordBytes, RotaryDim, Neox>(
+                        a, begin, end - begin, used, start, scratch, ring, kv_offset);
+                else
+                    short_decode<2, Ratio, RecordBytes, RotaryDim, Neox>(
+                        a, begin, end - begin, used, start, scratch, ring, kv_offset);
+                // Protect the shared warp sums if the same vector takes another request.
+                // With a ring, the publication barrier below already serves this purpose.
+                if (!ring && b + num_vectors < a->batch)
+                    asc_syncthreads();
+                handled = true;
+            }
+        }
+        if (!handled) for (uint32_t j = shard * kWarpsPerVector + warp; j < out_end - out_begin;
              j += shards * kWarpsPerVector) {
             const uint64_t t = cu_out ? uint64_t(j) * Ratio + first_boundary : j;
             if (t >= used || (start + t + 1) % Ratio != 0) {
@@ -492,7 +296,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void epilogue_
     }
 }
 
-template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
+template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool Compact = false>
 __aicore__ inline void run_epilogue(const Args& a, uint32_t vector_idx, uint32_t num_vectors) {
     const bool share = a.cu_out && a.batch && a.batch < num_vectors;
     if (!share && vector_idx >= a.batch)
@@ -513,7 +317,7 @@ __aicore__ inline void run_epilogue(const Args& a, uint32_t vector_idx, uint32_t
     for (uint32_t i = 0; i < sizeof(Args) / sizeof(ArgWord); ++i)
         dst[i] = src[i];
     asc_sync_pipe(PIPE_ALL);
-    asc_vf_call<epilogue_vf<Ratio, RecordBytes, RotaryDim, Neox>>(
+    asc_vf_call<epilogue_vf<Ratio, RecordBytes, RotaryDim, Neox, Compact>>(
         cce::dim3(kEpilogueThreads), reinterpret_cast<__ubuf__ const Args*>(dst),
         request, num_vectors, shard, shards);
     asc_sync_pipe(PIPE_ALL);

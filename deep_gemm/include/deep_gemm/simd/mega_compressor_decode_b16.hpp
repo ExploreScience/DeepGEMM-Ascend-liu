@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/simd/mega_compressor_group_decode.hpp>
+#include <deep_gemm/simd/mega_compressor_pair.hpp>
 
 namespace deep_gemm::mega_compressor {
 
@@ -78,6 +79,24 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void decode_b1
         prev_kv = curr - 2 * kHeadDim;
         prev_gate = prev_kv + kHeadDim;
     }
+    if (!a->gamma || a->blocks_per_token == 2) {
+        auto q = reinterpret_cast<__ubuf__ float*>(512);
+        if (aligned) {
+            auto pairs = reinterpret_cast<__ubuf__ float2*>(q);
+            pairs[thread] = reinterpret_cast<__gm__ const float2*>(prev_kv)[thread];
+            pairs[256 + thread] = reinterpret_cast<__gm__ const float2*>(curr)[thread];
+            pairs[512 + thread] = reinterpret_cast<__gm__ const float2*>(prev_gate)[thread];
+            pairs[768 + thread] = reinterpret_cast<__gm__ const float2*>(curr + 512)[thread];
+        } else {
+            for (uint32_t c = thread; c < kHeadDim; c += kEpilogueThreads) {
+                q[c] = prev_kv[c];
+                q[512 + c] = curr[c];
+                q[1024 + c] = prev_gate[c];
+                q[1536 + c] = curr[512 + c];
+            }
+        }
+        return;
+    }
     const uint32_t warp = thread / kWarpSize, lane = thread % kWarpSize;
     const uint32_t c0 = 2 * kWarpSize * warp + lane;
     const auto gamma = reinterpret_cast<__gm__ const bfloat16_t*>(a->gamma);
@@ -134,41 +153,6 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void decode_b1
 }
 
 using B16FloatPair = float __attribute__((ext_vector_type(2), may_alias));
-using B16Word [[gnu::may_alias]] = uint32_t;
-
-template <uint32_t RecordBytes>
-__simt_callee__ __aicore__ inline void write_b16_pair(
-    __gm__ uint8_t* record, uint32_t c, float x, float y) {
-    constexpr uint32_t group = RecordBytes == 288 ? 16 : 32;
-    float amax = fmaxf(fabsf(x), fabsf(y));
-    #pragma unroll
-    for (uint32_t d = group / 4; d; d /= 2)
-        amax = fmaxf(amax, asc_shfl_xor(amax, d));
-    if constexpr (RecordBytes == 288) {
-        const float scale = fminf(fmaxf(amax, 6.f / 512.f) * (1.f / 6.f), 448.f);
-        const uint32_t code = __asc_cvt_float_to_fp8(scale, __ASC_SATFINITE, __ASC_E4M3);
-        const float inv = 1.f / positive_e4m3_value(code);
-        record[c / 2] = static_cast<uint8_t>(encode_e2m1(x * inv) | (encode_e2m1(y * inv) << 4));
-        if (c % group == 0)
-            record[256 + c / group] = static_cast<uint8_t>(code);
-    } else {
-        const float scale = fmaxf(amax, 1.e-4f) * (1.f / 448.f);
-        const uint32_t code = ((__float_as_uint(scale) - 1) >> 23) + 1;
-        const float inv = __uint_as_float((254u - code) << 23);
-        // Odd page strides can change alignment from one record to the next.
-        if ((reinterpret_cast<uintptr_t>(record) & 1u) == 0) {
-            using Payload [[gnu::may_alias]] = uint16_t;
-            const auto packed = __asc_cvt_float2_to_fp8x2(
-                float2{x * inv, y * inv}, __ASC_SATFINITE, __ASC_E4M3);
-            reinterpret_cast<__gm__ Payload*>(record)[c / 2] = packed;
-        } else {
-            record[c] = __asc_cvt_float_to_fp8(x * inv, __ASC_SATFINITE, __ASC_E4M3);
-            record[c + 1] = __asc_cvt_float_to_fp8(y * inv, __ASC_SATFINITE, __ASC_E4M3);
-        }
-        if (c % group == 0)
-            record[512 + c / group] = static_cast<uint8_t>(code);
-    }
-}
 
 template <uint32_t RecordBytes>
 __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void decode_b16_pair_vf(
@@ -261,6 +245,103 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void decode_b1
     write_b16_pair<RecordBytes>(reinterpret_cast<__gm__ uint8_t*>(p->record), c, pair.x, pair.y);
 }
 
+__simd_vf__ inline void vf_decode_exact() {
+    auto kv = reinterpret_cast<__ubuf__ float*>(512);
+    auto gate = kv + 1024;
+    auto pooled = reinterpret_cast<__ubuf__ float*>(8704);
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_float one;
+    asc_duplicate_scalar(one, 1.0f, mask);
+    #pragma clang loop unroll(disable)
+    for (uint16_t t = 0; t < 8; ++t) {
+        const uint32_t p = t * 64;
+        vector_float a, b, g, h, peak, total, result;
+        asc_loadalign(a, kv + p);
+        asc_loadalign(b, kv + p + 512);
+        asc_loadalign(g, gate + p);
+        asc_loadalign(h, gate + p + 512);
+        asc_max(peak, g, h, mask);
+        asc_exp_sub(g, g, peak, mask);
+        asc_exp_sub(h, h, peak, mask);
+        asc_add(total, g, h, mask);
+        // The sum is in [1,2]. Refine the vector divider result by its FMA residual.
+        vector_float inverse, negative, residual;
+        asc_div(inverse, one, total, mask);
+        asc_mul_scalar(negative, total, -1.0f, mask);
+        asc_duplicate_scalar(residual, 1.0f, mask);
+        asc_mula(residual, negative, inverse, mask);
+        asc_mula(inverse, inverse, residual, mask);
+        asc_duplicate_scalar(result, 0.0f, mask);
+        asc_mula(result, a, g, mask);
+        asc_mula(result, b, h, mask);
+        asc_mul(result, result, inverse, mask);
+        // The normalization input must be rounded to BF16 before squaring.
+        vector_bfloat16_t rounded;
+        asc_float2bfloat16_rn(rounded, result, mask, ASC_POSITION_EVEN);
+        asc_bfloat162float(result, rounded, mask, ASC_POSITION_EVEN);
+        asc_storealign(pooled + t * 64, result, mask);
+    }
+}
+__simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void decode_exact_out(uintptr_t output, uint32_t row) {
+    const auto pooled = reinterpret_cast<__ubuf__ const float*>(8704);
+    auto out = reinterpret_cast<__gm__ bfloat16_t*>(output) + row * kHeadDim;
+    for (uint32_t c = threadIdx.x; c < kHeadDim; c += kEpilogueThreads)
+        out[c] = __float2bfloat16_rn(pooled[c]);
+}
+
+// Read even and odd BF16-rounded lanes in DeepInfer reduction order.
+__simd_vf__ inline void decode_squares() {
+    auto x = reinterpret_cast<__ubuf__ uint32_t*>(8704);
+    auto sums = reinterpret_cast<__ubuf__ float*>(2560);
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_float a, b, c, d, even, odd, result;
+    asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd), x);
+    asc_mul(a, even, even, mask);
+    asc_mul(b, odd, odd, mask);
+    asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd), x + 128);
+    asc_mul(c, even, even, mask);
+    asc_mul(d, odd, odd, mask);
+    asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd), x + 256);
+    asc_mula(a, even, even, mask);
+    asc_mula(b, odd, odd, mask);
+    asc_loadalign_deintlv(reinterpret_cast<vector_uint32_t&>(even), reinterpret_cast<vector_uint32_t&>(odd), x + 384);
+    asc_mula(c, even, even, mask);
+    asc_mula(d, odd, odd, mask);
+    asc_add(a, a, b, mask);
+    asc_add(a, a, c, mask);
+    asc_add(a, a, d, mask);
+    asc_reduce_sum(result, a, mask);
+    asc_storealign(sums, result, mask);
+}
+
+template <uint32_t RecordBytes>
+__simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void v7_norm_store(
+    __ubuf__ const Args* a, __ubuf__ const DecodeB16Plan* p, uint32_t row) {
+    const auto x = reinterpret_cast<__ubuf__ const float*>(8704);
+    const float sum = *reinterpret_cast<__ubuf__ const float*>(2560);
+    const float mean = fmaf(sum, 1.f / 512.f, a->eps);
+    float r = 1.f / sqrtf(mean);
+    const float z = mean * r;
+    const float err = fmaf(-z, r, 1.f) - fmaf(mean, r, -z) * r;
+    r = fmaf(0.5f * r, err, r);
+    const uint32_t c = threadIdx.x * 2;
+    const auto gamma = reinterpret_cast<__gm__ const bfloat16_t*>(a->gamma);
+    const auto normalized = __floats2bfloat162_rn(
+        (x[c] * r) * __bfloat162float(gamma[c]), (x[c + 1] * r) * __bfloat162float(gamma[c + 1]));
+    reinterpret_cast<__gm__ B16Word*>(a->out)[row * 256 + threadIdx.x] = __builtin_bit_cast(uint32_t, normalized);
+    if (!p->record) return;
+    float2 v = __bfloat1622float2(normalized);
+    if (c >= 448) {
+        const auto trig = reinterpret_cast<__gm__ const float*>(p->trig);
+        const uint32_t j = (c - 448) / 2;
+        const float co = trig[j], si = trig[j + 32];
+        const float even = fmaf(v.x, co, -v.y * si);
+        const float odd = fmaf(v.x, si, v.y * co);
+        v = __bfloat1622float2(__floats2bfloat162_rn(even, odd));
+    }
+    write_b16_pair<RecordBytes>(reinterpret_cast<__gm__ uint8_t*>(p->record), c, v.x, v.y);
+}
+
 template <uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
 __aicore__ inline void run_decode_b16_groups(const Args& a, uint32_t sub) {
     static_assert(RotaryDim == 64 && !Neox);
@@ -269,15 +350,18 @@ __aicore__ inline void run_decode_b16_groups(const Args& a, uint32_t sub) {
     const bool zero = vector >= windows;
     const uint32_t request = zero ? vector - windows : vector / groups;
     const uint32_t begin = request * length;
-    const int32_t start = reinterpret_cast<__gm__ const int32_t*>(a.starts)[request];
-    const uint32_t used = a.used ? uint32_t(reinterpret_cast<__gm__ const int32_t*>(a.used)[request]) : length;
+    const bool raw = a.blocks_per_token == 2;
+    const uint32_t used = raw
+        ? (reinterpret_cast<__gm__ const uint8_t*>(a.used)[begin] ? length : 0u)
+        : (a.used ? uint32_t(reinterpret_cast<__gm__ const int32_t*>(a.used)[request]) : length);
+    const int32_t start = used ? reinterpret_cast<__gm__ const int32_t*>(a.starts)[raw ? begin : request] : 0;
     const auto table = reinterpret_cast<__gm__ const int32_t*>(a.blocks);
     const uint32_t block = used && used <= length ? uint32_t(table[a.blocks_per_token ? begin : request]) : 0;
     const bool live = start >= 0 && used <= length && (!used || block < a.state_blocks);
     const uint32_t parity = uint32_t(start) % 2;
     const uint32_t group = vector % groups;
     const uint32_t emit = 1 - parity + 2 * group;
-    const bool paired = live && !zero && used == length &&
+    const bool paired = a.blocks_per_token != 2 && a.gamma && live && !zero && used == length &&
                         ((a.scratch | a.state) & 15u) == 0 && (a.state_stride & 3u) == 0 &&
                         ((a.gamma | a.out) & 3u) == 0;
     uint32_t slot0 = 0;
@@ -289,7 +373,7 @@ __aicore__ inline void run_decode_b16_groups(const Args& a, uint32_t sub) {
         plan->group = group;
         slot0 = (uint32_t(start) + (paired ? emit : group)) % a.ring_size;
         plan->record = plan->trig = 0;
-        if (emit < used) {
+        if (a.gamma && emit < used) {
             const uint32_t row = begin + emit;
             const int32_t slot = reinterpret_cast<__gm__ const int32_t*>(a.slots)[row];
             if (slot >= 0 && uint64_t(slot) < uint64_t(a.pages) * a.page_size) {
@@ -321,6 +405,19 @@ __aicore__ inline void run_decode_b16_groups(const Args& a, uint32_t sub) {
                 cce::dim3(kEpilogueThreads), reinterpret_cast<__ubuf__ const Args*>(0),
                 reinterpret_cast<__ubuf__ const DecodeB16Plan*>(kDecodeGroupPlanOffset), slot0, emit);
         asc_sync_pipe(PIPE_ALL);
+        if (raw && !zero && emit < used) {
+            vf_decode_exact();
+            asc_sync_pipe(PIPE_ALL);
+            if (a.gamma) {
+                decode_squares();
+                asc_sync_pipe(PIPE_ALL);
+                asc_vf_call<v7_norm_store<RecordBytes>>(cce::dim3(kEpilogueThreads),
+                    reinterpret_cast<__ubuf__ const Args*>(0),
+                    reinterpret_cast<__ubuf__ const DecodeB16Plan*>(kDecodeGroupPlanOffset), begin + emit);
+            } else
+                asc_vf_call<decode_exact_out>(cce::dim3(kEpilogueThreads), a.out, begin + emit);
+            asc_sync_pipe(PIPE_ALL);
+        }
     }
 }
 

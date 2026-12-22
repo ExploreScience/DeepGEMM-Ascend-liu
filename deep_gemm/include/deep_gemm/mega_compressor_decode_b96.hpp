@@ -1,6 +1,10 @@
 #pragma once
 
-#include <deep_gemm/mega_compressor.hpp>
+#include <deep_gemm/mega_compressor_common.hpp>
+#include <deep_gemm/simd/mega_compressor_short.hpp>
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#include <deep_gemm/simd/mega_compressor_group_decode.hpp>
+#endif
 
 namespace deep_gemm::mega_compressor {
 
