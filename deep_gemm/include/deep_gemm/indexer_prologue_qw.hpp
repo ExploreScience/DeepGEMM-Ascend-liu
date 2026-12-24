@@ -121,7 +121,7 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
 // Q heads in a group share the activation and its scales in L1. The short
 // Ascend 950 schedule sends each 128-channel head to the Vector as it finishes.
 // Larger groups project adjacent heads together and send each pair with one FIX.
-template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
+template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads, bool kVectorFence = false>
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
@@ -226,14 +226,22 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
             constexpr uint32_t scale_pitch = aligned(kStoreHeads * 4u, 32u);
             constexpr ub_ptr<float> sine(64, 64, kSinOffset), cosine(64, 64, kCosOffset);
             // Gather all packed Q and scale records of this group before their two GM stores.
-            constexpr ub_ptr<uint8_t> packed(kMaxRowsPerAiv, kStoreHeads * 64, kPackedOffset);
-            constexpr ub_ptr<uint8_t> scale(kMaxRowsPerAiv, scale_pitch, packed.offset(1));
-            static_assert(scale.offset(1) <= UBSizeBytes - 8 * 1024);
+            constexpr ub_ptr<uint8_t> packed_base(kMaxRowsPerAiv, kStoreHeads * 64, kPackedOffset);
+            // Four heads per band leave room for two packed outputs.
+            // Wait on each store only when V needs that slot again.
+            constexpr uint32_t slots = kVectorFence && kStoreHeads == 4 ? 2 : 1;
+            constexpr ub_ptr<uint8_t> scale_base(kMaxRowsPerAiv, scale_pitch, packed_base.offset(slots));
+            static_assert(scale_base.offset(slots) <= UBSizeBytes - 8 * 1024);
             if (valid) {
                 load_rope<kND>(sn, cs, nd, first, valid);
             }
-            // One row tile can keep its RoPE tables while retiring two independent 16-head bands.
+            // Reuse the RoPE tables across all output bands of this row tile.
             for (uint32_t band = 0; band < kGroupHeads; band += kStoreHeads) {
+                const uint32_t slot = band / kStoreHeads % slots;
+                const auto packed = packed_base[slot];
+                const auto scale = scale_base[slot];
+                if (slots == 2 && band >= 2 * kStoreHeads && valid)
+                    asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(slot));
                 for (uint32_t h = 0; h < kStoreHeads; h += kHeadsPerProjection) {
                     const uint32_t out = sequence & 1;
                     wait_intra_block(PIPE_V, sub, out);
@@ -254,8 +262,17 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                     const uint64_t offset = first * 32 + head + band;
                     copy_ub_to_gm(q + offset * 64, packed, valid, kStoreHeads * 64, 32 * 64);
                     copy_ub_to_gm(qsf + offset * 4, scale, valid, kStoreHeads * 4, 32 * 4);
-                    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-                    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    // Intermediate bands reuse the packed buffers only from V.
+                    // Let scalar issue proceed while MTE3 drains the previous band.
+                    if (slots == 2 && band + 2 * kStoreHeads < kGroupHeads) {
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(slot));
+                    } else if (slots == 1 && kVectorFence && band + kStoreHeads < kGroupHeads) {
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                        asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                    } else {
+                        asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                        asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    }
                 }
             }
         }
@@ -279,7 +296,7 @@ struct StoreFloatWeights {
 };
 
 template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
-          uint32_t kStoreHeads = 16, bool kND = false>
+          uint32_t kStoreHeads = 16, bool kND = false, bool kVectorFence = false>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
@@ -343,7 +360,7 @@ __aicore__ inline void run(
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     } else if (tokens % (kQRows * get_block_num()) == 0) {
         // Whole waves of row tiles give every core a complete 32-head row tile.
-        project_q_head_groups<kND, 32, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
+        project_q_head_groups<kND, 32, kStoreHeads, kVectorFence>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
                                                     descale_q, tokens, sequence, nd);
 #endif
     } else if (tokens >= 256) {

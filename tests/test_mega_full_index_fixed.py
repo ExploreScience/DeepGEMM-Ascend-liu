@@ -1,0 +1,99 @@
+"""Fixed C1 and packed Prefill parity against two standalone launches."""
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_npu")
+from test_index_prolog import dg
+from test_index_prolog_paged_mqa_logits_topk import inputs
+
+
+@pytest.mark.parametrize("path,batch,length,page", [
+    ("decode_c1", 16, 4096, 64),
+    ("decode_c1", 16, 32771, 64),
+    ("decode_c1", 16, 65542, 128),
+    ("decode_c1", 16, 257, 128),
+    ("prefill_c1", 1, 4096, 64),
+    ("prefill_c1", 1, 4096, 128),
+    ("prefill_c1", 1, 8192, 64),
+    ("prefill_c1", 16, 256, 64),
+    ("prefill_c1", 16, 1024, 64),
+    ("prefill_c1", 8, 513, 128),
+    ("prefill_c1", 2, 3072, 64),
+    ("prefill_c1", 2, 3073, 128),
+    ("prefill_c1", 1, 8193, 64),
+    ("prefill_c1", 4, 1024, 128),
+    ("prefill_c2", 1, 2048, 64),
+    ("prefill_c2", 4, 513, 64),
+    ("prefill_c2", 8, 575, 128),
+    ("prefill_c2", 1, 3071, 128),
+    ("prefill_c2", 1, 3072, 64),
+    ("prefill_c2", 1, 3073, 64),
+    ("prefill_c2", 2, 4097, 128),
+    ("prefill_c2", 16, 1024, 64),
+    ("prefill_c2", 1, 8191, 128),
+    ("prefill_c2", 1, 8192, 64),
+    ("prefill_c2", 1, 8193, 64),
+    ("prefill_c2", 4, 1024, 128),
+    ("prefill_c2", 16, 128, 64),
+])
+@torch.inference_mode()
+def test_fixed_index(dg, path, batch, length, page):
+    prefill = path.startswith("prefill")
+    ratio = 2 if path.endswith("c2") else 1
+    t = 4096 if prefill else 96
+    rows = t // ratio
+    group = t // batch
+    _, _, _, _, a, _, _ = inputs(dg, t, rows, length, page, group, 512)
+    del a["latent"]
+    a["x"] = a["x"][:t].contiguous()
+    gen = torch.Generator().manual_seed(2600 + length)
+    history = length - group // ratio
+    row = torch.arange(rows, dtype=torch.int32)
+    pos = history + row % (group // ratio)
+    slots = a["block_table"].cpu()[row.long() * ratio, pos.long() // page] * page + pos % page
+    lens = (history + (torch.arange(t, dtype=torch.int32) % group + 1) // ratio).view(t, 1).npu()
+    angle = torch.randn(length + 1, 32, generator=gen)
+    trig = torch.cat([angle.cos(), angle.sin()], 1).npu()
+    a.update(context_lens=lens, slots=slots.npu(), positions=pos.npu(), cos_sin_cache=trig,
+             schedule_meta=dg.get_paged_mqa_logits_metadata(lens, 32, a["indices"]))
+    c = dict(wkv=(torch.randn(512, 5120, generator=gen) * 0.01).bfloat16().npu(),
+             cmp_norm_weight=torch.randn(512, generator=gen).bfloat16().npu(),
+             cmp_cos_sin_cache=trig,
+             cmp_kv_cache=torch.full((a["index_k_cache"].size(0), page, 1, 288),
+                                     165, dtype=torch.uint8, device="npu"))
+    cu = torch.arange(batch + 1, dtype=torch.int32).npu()
+    if prefill:
+        c["cu_seqlens"] = cu * group
+    if ratio == 2:
+        c.update(wgate=(torch.randn(512, 5120, generator=gen) * 0.01).bfloat16().npu(),
+                 state_cache=torch.randn(batch, 7, 2, 512, generator=gen).npu(),
+                 state_block_table=cu[:-1], start_pos=cu * (length * ratio),
+                 cu_compressed_seqlens=cu * (group // ratio))
+    elif not prefill:
+        c["start_pos"] = pos.npu()
+    main = c["cmp_kv_cache"].clone()
+    index = a["index_k_cache"].clone()
+    direct = index.clone() if prefill else None
+    state = c["state_cache"].clone() if ratio == 2 else None
+    ref = dg.mega_compressor(
+        a["x"] if prefill else a["x"].view(96, 1, 5120), c["wkv"], c.get("wgate"), state,
+        c["cmp_norm_weight"], c.get("start_pos", cu[:-1] * group), a["positions"], a["slots"],
+        trig, main, state_block_table=c.get("state_block_table"), cu_seqlens=c.get("cu_seqlens"),
+        cu_compressed_seqlens=c.get("cu_compressed_seqlens", c.get("cu_seqlens")),
+        cmp_ratio=ratio, start_pos_is_cu_k=ratio == 2)
+    topk, _ = dg.index_prolog_paged_mqa_logits_topk(**dict(a, latent=ref, index_k_cache=index))
+    got, latent = getattr(dg, "mega_full_index_" + path)(**a, **c)
+    pairs = [(latent, ref), (c["cmp_kv_cache"], main), (a["index_k_cache"], index), (got, topk)]
+    if state is not None:
+        pairs.append((c["state_cache"], state))
+    if direct is not None:
+        # TopK alone can hide a missing scale store on short causal rows.
+        for offset in range(0, rows, 256):
+            sl = slice(offset, offset + 256)
+            dg.index_prolog_k(
+                latent=ref[sl], wk=a["wk"], norm_weight=a["norm_weight"],
+                positions=a["positions"][sl], cos_sin_cache=trig, slots=a["slots"][sl],
+                index_k_cache=direct, eps=a["eps"], is_neox=False)
+        pairs.extend([(index, direct), (a["index_k_cache"], direct)])
+    for actual, expected in pairs:
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)

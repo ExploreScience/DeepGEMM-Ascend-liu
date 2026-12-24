@@ -514,8 +514,21 @@ __simt_vf__ __aicore__ __launch_bounds__(256) inline void store_ring_c2(
         reinterpret_cast<__gm__ FourFloats*>(dst+512-off)[0] = kv[4096+i];
     }
 }
+// The 256-thread tail uses only half of the 32 KiB pooled tile.
+constexpr uintptr_t kTailArgs = kPrefillProjectionBytes + 16 * 1024;
+static_assert(kTailArgs + sizeof(Args) <= kOwnerOffset);
+
+template <bool SaveArgs>
 __simt_vf__ __aicore__ __launch_bounds__(256) inline void store_tail_c2(
     __ubuf__ const Args* a, uint32_t stripe, uint32_t half_id) {
+    if constexpr (SaveArgs) {
+        if (!threadIdx.x) {
+            auto* tail = reinterpret_cast<__ubuf__ Args*>(kTailArgs);
+            tail->scratch = a->scratch;
+            tail->out = a->out;
+            tail->eps = a->eps;
+        }
+    }
     const uint32_t begin = reinterpret_cast<__ubuf__ const uint32_t*>(kRing+8)[0];
     const auto ring = reinterpret_cast<__gm__ float*>(reinterpret_cast<__ubuf__ const uintptr_t*>(kRing)[0]);
     const auto kv = reinterpret_cast<__ubuf__ const FourFloats*>(kPrefillTileOffset) + half_id*64*32;
@@ -625,7 +638,7 @@ __simt_vf__ __aicore__ __launch_bounds__(512) inline void finish_c2(
 }
 
 template <uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool IndexBF16, bool SplitRows = false>
-__aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start, uintptr_t wi, uintptr_t oi) {
+__aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start, uintptr_t wi, uintptr_t oi, bool* released = nullptr) {
     if DG_IS_AIV { copy_prefill_args_to_ub(a); }
     for (uint32_t first = 0, wave = 0; first < a.tokens; first += kPrefillWaveRows, ++wave) {
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
@@ -648,9 +661,18 @@ __aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start, uintptr
                         asc_sync_pipe(PIPE_ALL);
                         asc_vf_call<publish_c2>(cce::dim3(256),args,row,n);
                         asc_sync_inter_arrive(PIPE_V,5+h);
-                        asc_vf_call<store_tail_c2>(cce::dim3(256),args,n,h);
+                        if (released && h == 1) {
+                            asc_vf_call<store_tail_c2<true>>(cce::dim3(256),args,n,h);
+                            // Finish reads only the upper UB. FIX may now publish Q pairs.
+                            set_intra_block(PIPE_V, sub, 9);
+                            *released = true;
+                        } else {
+                            asc_vf_call<store_tail_c2<false>>(cce::dim3(256),args,n,h);
+                        }
                         asc_sync_inter_wait(PIPE_V,5+h);
-                        asc_vf_call<finish_c2>(cce::dim3(256),args,row/2,n);
+                        const auto* finish_args = released && h == 1
+                            ? reinterpret_cast<__ubuf__ const Args*>(kTailArgs) : args;
+                        asc_vf_call<finish_c2>(cce::dim3(256),finish_args,row/2,n);
                         asc_sync_pipe(PIPE_ALL);
                     }
                 }

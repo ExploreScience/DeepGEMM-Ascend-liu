@@ -1,0 +1,64 @@
+#pragma once
+
+#include <deep_gemm/layout/mega_full_index_decode_c2.hpp>
+#include "../apis/mega_compressor.hpp"
+#include "../apis/indexer_prologue_qw.hpp"
+#include "index_prolog_plan.hpp"
+
+namespace deep_gemm::index_prolog {
+
+static void launch_decode_c2(
+    const mega_compressor::Prepared& compressor, const ipqw::Prepared& a,
+    const torch::Tensor& wqb, const torch::Tensor& ww, const torch::Tensor& wk,
+    const torch::Tensor& gamma, const torch::Tensor& trig, const torch::Tensor& cache,
+    const torch::Tensor& lengths, const torch::Tensor& table, const torch::Tensor& requests,
+    const torch::Tensor& tokens, Plan schedule, bool nz, bool neox, uint32_t page, uint32_t mode,
+    float scale, double eps, uint32_t max_len, uint32_t fixed_ratio, uint32_t tokens_in) {
+    const bool prefill = tokens_in == 4096;
+    const auto name = !fixed_ratio ? "mega_full_index_decode_c2" :
+                      !prefill ? "mega_full_index_decode_c1" :
+                      fixed_ratio == 1 ? "mega_full_index_prefill_c1" : "mega_full_index_prefill_c2";
+    // Specialize only the short C1 batch. Other shapes retain their original JIT source.
+    const bool short_c1 = prefill && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
+                          page == 64 && mode == 1 && trig.size(1) == 64 && max_len <= 1024;
+    const auto code = std::format(R"(
+#include <deep_gemm/{}.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::index_prolog::{}<
+        {}, {}, {}, {}, {}, {}, {}{}>);
+}}
+)", name, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
+    short_c1 ? ", true" : "");
+    // Match the compressor's reduction and VF compilation policy.
+    deep_jit::Ascend::CompilerOptions flags{
+        .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};
+    // The online selector spills VF arguments when compiled alongside SIMT
+    // compression. Override the default zero stack only for this instantiation.
+    if (mode == 2)
+        flags.extra_bisheng_flags.insert(flags.extra_bisheng_flags.end(),
+                                         {"-mllvm", "-cce-vf-stack-size=4096"});
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code, flags);
+        return;
+    }
+    const auto kernel = jit->compile(name, code, flags);
+    const auto addr = [](const torch::Tensor& t) -> uintptr_t {
+        return t.defined() ? reinterpret_cast<uintptr_t>(t.data_ptr()) : 0;
+    };
+    const float hi = static_cast<float>(eps);
+    const DecodeC2Args args{
+        .kv = compressor.params.kv,
+        .x = addr(a.x), .qr = addr(a.qr), .wqb = addr(wqb), .ww = addr(ww),
+        .qr_sf = addr(a.qr_sf), .wqb_sf = addr(a.wqb_sf), .sin = addr(a.sin), .cos = addr(a.cos),
+        .q = addr(a.q_result), .q_sf = addr(a.sf_result), .w = addr(a.w_result),
+        .wk = addr(wk), .gamma = addr(gamma), .trig = addr(trig), .cache = addr(cache),
+        .lengths = addr(lengths), .table = addr(table), .requests = addr(requests), .tokens = addr(tokens),
+        .pages = uint64_t(cache.size(0)), .page_stride = uint64_t(cache.stride(0)),
+        .w_stride = uint64_t(wk.stride(0)), .trig_stride = uint64_t(trig.stride(0)),
+        .k_begin = schedule.k_begin, .table_stride = uint32_t(table.stride(0)), .max_len = max_len,
+        .scale = scale, .eps_hi = hi, .eps_lo = static_cast<float>(eps - hi)};
+    // Mixed SIMT/VF has a 224 KiB ceiling, including compiler-reserved storage.
+    launch_replicated(kernel, {.stream = compressor.stream, .num_blocks = 32, .num_ubuf_bytes = 208 * 1024}, args);
+}
+
+} // namespace deep_gemm::index_prolog

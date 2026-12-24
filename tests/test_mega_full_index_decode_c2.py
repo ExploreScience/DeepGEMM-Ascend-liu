@@ -1,0 +1,105 @@
+"""Five-way parity against two independent launches on a fixed NextN batch."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_npu")
+from test_index_prolog import dg
+from test_index_prolog_paged_mqa_logits_topk import inputs
+
+
+def make_decode_case(dg, length, page, padded):
+    # Use the four-way suite's randomized page table, packed index history and NZ weights.
+    _, _, _, _, args, _, _ = inputs(dg, 96, 96, length, page, 6, 512, nz=padded)
+    del args["latent"]
+    args["x"] = args["x"][:96].contiguous()
+    gen = torch.Generator().manual_seed(951 + length)
+    batch = torch.arange(16, dtype=torch.int32)
+    request = batch.repeat_interleave(6)
+    start = 2 * (length - 3) + batch % 2
+    raw = start[request.long()] + torch.arange(96, dtype=torch.int32) % 6
+    live = request < (14 if padded else 16)
+    emit = live & (raw % 2 == 1)
+    logical = raw // 2
+    table = args["block_table"].cpu()
+    slots = torch.full((96,), -1, dtype=torch.int32)
+    slots[emit] = table[emit, (logical[emit] // page).long()] * page + logical[emit] % page
+    angles = torch.randn(length + 1, 32, generator=gen)
+    trig = torch.cat((angles.cos(), angles.sin()), 1).npu()
+    sizes = torch.where(live, (raw + 1) // 2, 0).view(96, 1).int().npu()
+    args.update(positions=logical.to(torch.int64 if padded else torch.int32).npu(),
+                slots=slots.npu(), cos_sin_cache=trig, context_lens=sizes,
+                schedule_meta=dg.get_paged_mqa_logits_metadata(sizes, 32, args["indices"]))
+    pages = args["index_k_cache"].shape[0]
+    cmp = dict(
+        wkv=(torch.randn(512, 5120, generator=gen) * 0.01).bfloat16().npu(),
+        wgate=(torch.randn(512, 5120, generator=gen) * 0.01).bfloat16().npu(),
+        state_cache=torch.randn(16, 7, 2, 512, generator=gen).npu(),
+        cmp_norm_weight=torch.randn(512, generator=gen).bfloat16().npu(),
+        start_pos=raw.npu(), cmp_cos_sin_cache=trig,
+        cmp_kv_cache=torch.full((pages, page, 1, 288), 0xA5, dtype=torch.uint8, device="npu"),
+        state_block_table=request.npu(), valid_token_mask=live.npu(),
+    )
+    return args, cmp
+
+
+@pytest.mark.parametrize("length,page,padded", [
+    (257, 64, False),       # all logical positions selected
+    (1025, 128, True),      # last three writes cross a page boundary
+    (4096, 64, False),
+    (8192, 64, False),      # full-row selection upper bound
+    (8193, 64, False),      # online selection with a one-key tail
+    (8193, 128, True),      # masked requests and a partial second query
+    (65536, 64, False),     # last unsigned 16-bit key
+    (65537, 64, False),     # first key requiring high index bits
+    (32771, 64, False),     # 65536 cached raw tokens plus six verification rows
+    (32769, 64, True),      # long context, invalid requests and ring wrap
+])
+@torch.inference_mode()
+def test_decode_c2_parity(dg, length, page, padded):
+    args, cmp = make_decode_case(dg, length, page, padded)
+    check_composition(dg, args, cmp)
+
+
+@pytest.mark.parametrize("length", [32771, 65537])
+@torch.inference_mode()
+def test_decode_c2_mixed_final_rows(dg, length):
+    args, cmp = make_decode_case(dg, length, 64, False)
+    # Exercise a partial output, exactly K, and a final compaction within
+    # one kernel. Also force several consecutive blocks to reuse each AIV.
+    sizes = [1, 512, 513, 0, 511, length, 1024, 1536, 1537, 63, 64, 65]
+    args["context_lens"] = torch.tensor(sizes * 8, dtype=torch.int32).view(96, 1).npu()
+    args["indices"][48:] = torch.arange(48, 96, dtype=torch.int32).npu()
+    args["schedule_meta"] = dg.get_paged_mqa_logits_metadata(
+        args["context_lens"], 32, args["indices"])
+    args["qr"].zero_()
+    check_composition(dg, args, cmp)
+
+
+def check_composition(dg, args, cmp):
+    state = cmp["state_cache"].clone()
+    main = cmp["cmp_kv_cache"].clone()
+    index = args["index_k_cache"].clone()
+    latent = dg.mega_compressor(
+        args["x"].view(16, 6, 5120), cmp["wkv"], cmp["wgate"], state,
+        cmp["cmp_norm_weight"], cmp["start_pos"], args["positions"], args["slots"],
+        cmp["cmp_cos_sin_cache"], main, state_block_table=cmp["state_block_table"],
+        seqused=cmp["valid_token_mask"], fixed_token_metadata=True)
+    want, _ = dg.index_prolog_paged_mqa_logits_topk(**dict(args, latent=latent, index_k_cache=index))
+    got, actual = dg.mega_full_index_decode_c2(**args, **cmp)
+    for name, result, expected in [
+        ("state", cmp["state_cache"], state), ("main", cmp["cmp_kv_cache"], main),
+        ("pre_rope_kv", actual, latent), ("index", args["index_k_cache"], index),
+        ("topk", got, want),
+    ]:
+        torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0, atol=0,
+                                   msg=lambda detail: f"{name}: {detail}")
+
+
+@torch.inference_mode()
+def test_decode_c2_rejects_invalid_inputs(dg):
+    args, cmp = make_decode_case(dg, 1025, 64, False)
+    for bad in [dict(topk=256), dict(x=args["x"][:-1]), dict(valid_token_mask=cmp["valid_token_mask"][:16]),
+                dict(cmp_kv_cache=cmp["cmp_kv_cache"][:-1]), dict(state_cache=cmp["state_cache"][:, :6])]:
+        with pytest.raises((RuntimeError, ValueError)):
+            dg.mega_full_index_decode_c2(**{**args, **cmp, **bad})

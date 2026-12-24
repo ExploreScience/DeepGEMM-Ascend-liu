@@ -2,10 +2,11 @@
 
 #include "index_prolog.hpp"
 #include "attention.hpp"
+#include "../jit_kernels/mega_full_index_decode_c2.hpp"
 
 namespace deep_gemm::index_prolog {
 
-static std::pair<torch::Tensor, torch::Tensor> paged_topk(
+static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
     const torch::Tensor& rope_cos, const torch::Tensor& latent, const torch::Tensor& wk,
@@ -14,7 +15,8 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk(
     const torch::Tensor& context_lens, const torch::Tensor& block_table, uint32_t max_context_len,
     const torch::Tensor& indices, uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     bool use_ascend_kv_layout, bool sorted_index,
-    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size) {
+    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size,
+    const mega_compressor::Prepared* compressor, uint32_t fixed_ratio = 0) {
     const auto device = qr.device();
     const bool meta = qr.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1);
@@ -66,6 +68,15 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk(
     }
     const uint32_t stride = align(topk, 8u);
     auto tokens = torch::empty_strided({t, topk}, {stride, 1}, qr.options().dtype(torch::kInt));
+    if (compressor) {
+        DJ_HOST_ASSERT(h == 512 && topk == 512 && blocks == 32 && !candidate_blocks && !candidate_block_size);
+        DJ_HOST_ASSERT((t == 96 && s == 96 && schedule.rows && schedule.rows <= 8) ||
+                       (t == 4096 && fixed_ratio && s * fixed_ratio == t));
+        launch_decode_c2(*compressor, a, wqb, ww, wk, norm_weight, cos_sin_cache, index_k_cache,
+                         context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, mode,
+                         softmax_scale, eps, max_context_len, fixed_ratio, t);
+        return {tokens, index_k_cache};
+    }
     const auto code = std::format(R"(
 #include <deep_gemm/index_prolog_paged_mqa_logits_topk.hpp>
 static void __instantiate() {{
@@ -99,6 +110,22 @@ static void __instantiate() {{
                     candidate_blocks ? candidate_blocks->data_ptr() : nullptr, block_topk);
     }
     return {tokens, index_k_cache};
+}
+
+static std::pair<torch::Tensor, torch::Tensor> paged_topk(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, const torch::Tensor& latent, const torch::Tensor& wk,
+    const torch::Tensor& norm_weight, const torch::Tensor& positions, const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& slots, const torch::Tensor& index_k_cache, float softmax_scale, double eps, bool is_neox,
+    const torch::Tensor& context_lens, const torch::Tensor& block_table, uint32_t max_context_len,
+    const torch::Tensor& indices, uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
+    bool use_ascend_kv_layout, bool sorted_index,
+    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size) {
+    return paged_topk_impl(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, latent,
+        wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox,
+        context_lens, block_table, max_context_len, indices, topk, schedule_meta, use_ascend_kv_layout,
+        sorted_index, candidate_blocks, candidate_block_size, nullptr);
 }
 
 static void register_paged_topk(pybind11::module_& m) {

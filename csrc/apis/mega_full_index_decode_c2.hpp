@@ -1,0 +1,142 @@
+#pragma once
+
+#include "index_prolog_paged_mqa_logits_topk.hpp"
+
+namespace deep_gemm::index_prolog {
+
+static std::pair<torch::Tensor, torch::Tensor> decode_c2(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, const torch::Tensor& wk, const torch::Tensor& norm_weight,
+    const torch::Tensor& positions, const torch::Tensor& cos_sin_cache, const torch::Tensor& slots,
+    const torch::Tensor& index_k_cache, const torch::Tensor& wkv, const torch::Tensor& wgate,
+    const torch::Tensor& state_cache, const torch::Tensor& cmp_norm_weight, const torch::Tensor& start_pos,
+    const torch::Tensor& cmp_cos_sin_cache, const torch::Tensor& cmp_kv_cache,
+    const torch::Tensor& state_block_table, const torch::Tensor& valid_token_mask, float norm_eps,
+    float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta) {
+    DJ_HOST_ASSERT(x.sizes() == at::IntArrayRef({96, 5120}) && x.is_contiguous() &&
+                   qr.dim() == 2 && qr.size(0) == 96 && topk == 512);
+    DJ_HOST_ASSERT(cmp_kv_cache.dim() == 4 && cmp_kv_cache.size(3) == 288 &&
+                   index_k_cache.dim() == 4 && cmp_kv_cache.size(1) == index_k_cache.size(1) &&
+                   cmp_kv_cache.size(0) == index_k_cache.size(0),
+                   "main and index cache must share physical slot numbering");
+    // Mutable buffers are live across both stages. Reject storage aliases
+    // before either stage can change state.
+    DJ_HOST_ASSERT(!state_cache.is_alias_of(cmp_kv_cache) && !state_cache.is_alias_of(index_k_cache) &&
+                   !cmp_kv_cache.is_alias_of(index_k_cache));
+    for (const auto* dst : {&state_cache, &cmp_kv_cache, &index_k_cache}) {
+        for (const auto* src : {&x, &qr, &wqb, &ww,
+                                &descale_qr, &descale_wqb, &rope_sin, &rope_cos, &wk, &norm_weight,
+                                &positions, &cos_sin_cache, &slots, &wkv, &wgate, &cmp_norm_weight,
+                                &start_pos, &cmp_cos_sin_cache, &state_block_table, &valid_token_mask,
+                                &context_lens, &block_table, &indices})
+            DJ_HOST_ASSERT(!dst->is_alias_of(*src), "distinct mutable cache storage required");
+        DJ_HOST_ASSERT(!schedule_meta || !dst->is_alias_of(*schedule_meta));
+    }
+    const auto cmp = mega_compressor::prepare(
+        x.view({16, 6, 5120}), wkv, wgate, state_cache, cmp_norm_weight, start_pos, positions,
+        slots, cmp_cos_sin_cache, cmp_kv_cache, state_block_table, std::nullopt, valid_token_mask,
+        std::nullopt, 2, norm_eps, false, std::nullopt, std::nullopt, false, false, true, false);
+    const auto result = paged_topk_impl(
+        x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
+        positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
+        block_table, max_context_len, indices, topk, schedule_meta, false, true, std::nullopt, 0, &cmp);
+    return {result.first, cmp.output};
+}
+
+template <bool Prefill, uint32_t Ratio>
+static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, const torch::Tensor& wk, const torch::Tensor& norm_weight,
+    const torch::Tensor& positions, const torch::Tensor& cos_sin_cache, const torch::Tensor& slots,
+    const torch::Tensor& index_k_cache, const torch::Tensor& wkv, const std::optional<torch::Tensor>& wgate,
+    const std::optional<torch::Tensor>& state_cache, const torch::Tensor& cmp_norm_weight, const std::optional<torch::Tensor>& start_pos,
+    const torch::Tensor& cmp_cos_sin_cache, const torch::Tensor& cmp_kv_cache,
+    const std::optional<torch::Tensor>& state_block_table, const std::optional<torch::Tensor>& cu_seqlens, const std::optional<torch::Tensor>& cu_compressed_seqlens, float norm_eps,
+    float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta) {
+    constexpr int t = Prefill ? 4096 : 96;
+    constexpr int rows = t / Ratio;
+    static_assert(Prefill || Ratio == 1);
+    DJ_HOST_ASSERT(x.sizes() == at::IntArrayRef({t, 5120}) && qr.dim() == 2 && qr.size(0) == t &&
+                   positions.numel() == rows && topk == 512 && cmp_cos_sin_cache.dim() == 2 &&
+                   cmp_cos_sin_cache.size(1) == 64);
+    DJ_HOST_ASSERT(cmp_kv_cache.dim() == 4 && cmp_kv_cache.size(3) == 288 && index_k_cache.dim() == 4 &&
+                   cmp_kv_cache.size(1) == index_k_cache.size(1) && cmp_kv_cache.size(0) == index_k_cache.size(0));
+    DJ_HOST_ASSERT(bool(wgate) == (Ratio == 2) && bool(state_cache) == (Ratio == 2) &&
+                   bool(state_block_table) == (Ratio == 2) && bool(cu_seqlens) == Prefill &&
+                   bool(cu_compressed_seqlens) == (Ratio == 2) && bool(start_pos) == (!Prefill || Ratio == 2));
+    if (Prefill)
+        DJ_HOST_ASSERT(cu_seqlens->dim() == 1 && cu_seqlens->numel() >= 2 && cu_seqlens->numel() <= 17);
+    const auto check_dst = [&](const torch::Tensor& dst) {
+        for (const auto* src : {&x, &qr, &wqb, &ww, &descale_qr, &descale_wqb, &rope_sin, &rope_cos,
+                                &wk, &norm_weight, &positions, &cos_sin_cache, &slots, &wkv, &cmp_norm_weight,
+                                &cmp_cos_sin_cache, &context_lens, &block_table, &indices})
+            DJ_HOST_ASSERT(!dst.is_alias_of(*src));
+        for (const auto* src : {&start_pos, &wgate, &state_block_table, &cu_seqlens,
+                                &cu_compressed_seqlens, &schedule_meta})
+            DJ_HOST_ASSERT(!*src || !dst.is_alias_of(**src));
+    };
+    check_dst(cmp_kv_cache);
+    check_dst(index_k_cache);
+    DJ_HOST_ASSERT(!cmp_kv_cache.is_alias_of(index_k_cache));
+    if (state_cache) {
+        check_dst(*state_cache);
+        DJ_HOST_ASSERT(!state_cache->is_alias_of(cmp_kv_cache) && !state_cache->is_alias_of(index_k_cache));
+    }
+    const auto starts = Prefill && Ratio == 1 ? cu_seqlens->narrow(0, 0, cu_seqlens->numel() - 1) : *start_pos;
+    const auto cmp = mega_compressor::prepare(
+        Prefill ? x : x.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
+        slots, cmp_cos_sin_cache, cmp_kv_cache, state_block_table, cu_seqlens, std::nullopt,
+        Ratio == 1 ? cu_seqlens : cu_compressed_seqlens, Ratio, norm_eps, false, std::nullopt, std::nullopt,
+        false, Ratio == 2, false, false);
+    const auto result = paged_topk_impl(
+        x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
+        positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
+        block_table, max_context_len, indices, topk, schedule_meta, false, true, std::nullopt, 0, &cmp, Ratio);
+    return {result.first, cmp.output};
+}
+
+static void register_decode_c2(pybind11::module_& m) {
+    namespace py = pybind11;
+    m.def("mega_full_index_decode_c2", &decode_c2, R"doc(
+Fixed NextN C2 + index K/QW + paged MQA + sorted TopK on Ascend 950 (32 Cubes).
+Returns (logical_topk_indices, pre_rope_kv). Updates state_cache, cmp_kv_cache
+and index_k_cache in place. x is contiguous BF16 [96,5120] in 16 groups of six.
+Within each group validity is uniform, positions consecutive, state block constant.
+Use -1 slots on non-emitting or padded rows. Both caches use the same physical
+slots. positions is compressed RoPE metadata, start_pos is raw token positions.
+Main RoPE is interleaved 64. is_neox applies only to the index path.
+)doc", py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
+          py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
+          py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
+          py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate"),
+          py::arg("state_cache"), py::arg("cmp_norm_weight"), py::arg("start_pos"),
+          py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table"),
+          py::arg("valid_token_mask"), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none());
+    const auto bind = [&](const char* name, auto fn) {
+        m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV.",
+              py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
+          py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
+          py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
+          py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate") = py::none(),
+          py::arg("state_cache") = py::none(), py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(),
+          py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(),
+          py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none());
+    };
+    bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
+    bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);
+    bind("mega_full_index_prefill_c2", &full_index_fixed<true, 2>);
+}
+
+} // namespace deep_gemm::index_prolog

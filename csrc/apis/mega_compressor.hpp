@@ -13,7 +13,14 @@ namespace deep_gemm::mega_compressor {
 
 using OptionalTensor = std::optional<torch::Tensor>;
 
-static torch::Tensor run(
+struct Prepared {
+    LaunchArgs params;
+    torch::Tensor output, scratch;
+    int cores;
+    aclrtStream stream;
+};
+
+static Prepared prepare(
     const torch::Tensor& x, const torch::Tensor& wkv, const OptionalTensor& wgate,
     const OptionalTensor& state_cache, const torch::Tensor& norm_weight, const torch::Tensor& start_pos,
     const torch::Tensor& positions_c, const torch::Tensor& slot_mapping_store_ca,
@@ -142,7 +149,7 @@ static torch::Tensor run(
     auto output = torch::empty({out_rows, dim}, x.options());
     if (batch == 0) {
         DJ_HOST_ASSERT(tokens == 0 && out_rows == 0);
-        return output;
+        return {params, output, {}, 0, nullptr};
     }
     const auto scratch = torch::empty({tokens, 2 * dim}, x.options().dtype(torch::kFloat));
     a.x = addr(x);
@@ -197,12 +204,31 @@ static torch::Tensor run(
         DJ_HOST_ASSERT(fixed_token_metadata && runtime->get_npu_arch() == 3510);
         a.gamma = 0;
     }
+    return {params, output, scratch, cores, stream};
+}
+
+static torch::Tensor run(
+    const torch::Tensor& x, const torch::Tensor& wkv, const OptionalTensor& wgate,
+    const OptionalTensor& state_cache, const torch::Tensor& norm_weight, const torch::Tensor& start_pos,
+    const torch::Tensor& positions_c, const torch::Tensor& slot_mapping_store_ca,
+    const torch::Tensor& cos_sin_cache, const torch::Tensor& cmp_kv_cache,
+    const OptionalTensor& state_block_table, const OptionalTensor& cu_seqlens,
+    const OptionalTensor& seqused, const OptionalTensor& cu_compressed_seqlens,
+    uint32_t cmp_ratio, float norm_eps, bool is_neox_style, const OptionalTensor& w_index, const OptionalTensor& index_out,
+    bool pooled_only, bool start_pos_is_cu_k, bool fixed_token_metadata, bool decode_pool_only) {
+    const auto prepared = prepare(x, wkv, wgate, state_cache, norm_weight, start_pos, positions_c,
+        slot_mapping_store_ca, cos_sin_cache, cmp_kv_cache, state_block_table, cu_seqlens, seqused,
+        cu_compressed_seqlens, cmp_ratio, norm_eps, is_neox_style, w_index, index_out, pooled_only,
+        start_pos_is_cu_k, fixed_token_metadata, decode_pool_only);
+    if (!prepared.cores) return prepared.output;
+    const c10::OptionalDeviceGuard guard(x.is_meta() ? std::nullopt : std::optional(x.device()));
     // The output layout is available during meta compilation even when all addresses are null.
     const auto layout = cu_compressed_seqlens ? OutputLayout::Compressed :
                         cu_seqlens ? OutputLayout::Ragged : OutputLayout::Fixed;
-    launch(params, hidden, cmp_ratio, width, rotary_dim, is_neox_style, cores, stream,
+    launch(prepared.params, x.size(-1), cmp_ratio, cmp_kv_cache.size(3), cos_sin_cache.size(1),
+           is_neox_style, prepared.cores, prepared.stream,
            layout, index_out && index_out->scalar_type() == torch::kBFloat16);
-    return output;
+    return prepared.output;
 }
 
 static void register_apis(pybind11::module_& m) {
