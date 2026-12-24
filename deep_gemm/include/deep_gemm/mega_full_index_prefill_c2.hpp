@@ -13,7 +13,7 @@ __global__ __mix__(1, 2) void mega_full_index_prefill_c2(DecodeC2Args) {
     const mega_compressor::LaunchArgs args{a.kv, 0, 0};
     bool released = false;
     mega_compressor::run_prefill_kv<5120, 32, 2, 288, 64, false, false>(args, Mode == 1 && Dr == 64 && Page == 64 ? &released : nullptr);
-    finish_fixed_index<4096, NZ, Pos64, Dr, NeoX, Rows, Page, Mode, true>(a, released);
+    finish_fixed_index<4096, NZ, Pos64, Dr, NeoX, Rows, Page, Mode, true, false, true>(a, released);
 #endif
 }
 

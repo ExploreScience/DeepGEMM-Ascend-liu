@@ -98,7 +98,7 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
 // SIMT compression lowers the mixed kernel UB ceiling to 224 KiB. Online
 // selection and fixed-512 compact selection both fit a 64-row MAD.
 template <uint32_t Page, uint32_t Mode, uint32_t T = 96, bool Compact64 = false,
-          bool FullRate = false>
+          bool FullRate = false, bool MatchPages = false>
 __aicore__ inline void decode_select(const DecodeC2Args& a) {
     auto* lengths = decode_ptr<uint32_t>(a.lengths);
     auto* table = decode_ptr<uint32_t>(a.table);
@@ -151,7 +151,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
         constexpr bool online = Mode == 2;
         constexpr bool fixed512 = Compact64 && Mode == 1;
         constexpr uint32_t mad_m = online || fixed512 ? 64 : 32;
-        const auto select = [&](auto count) __aicore__ {
+        const auto select = [&](auto count, auto wide) __aicore__ {
             constexpr uint32_t tiles = decltype(count)::value;
             constexpr uint32_t capacity = tiles * mad_m / 32;
             const auto make_scheduler = [&](uint32_t core) __aicore__ {
@@ -166,9 +166,9 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                 }
             };
             mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, Page, false, decltype(make_scheduler),
-                                 true, true, true, online, tiles, online, false, 0, true, false,
+                                 true, true, true, online, tiles, decltype(wide)::value, false, 0, true, false,
                                  0, false, online, fixed512, bypass,
-                                 fixed512 && !FullRate && Page == 64 && tiles == 8>(
+                                 fixed512 && !FullRate && Page == 64 && tiles == 8, MatchPages>(
                 {64, a.q}, {64, a.cache}, decode_ptr<int16_t>(a.q_sf),
                 decode_ptr<int16_t>(a.cache + Page * 64), {32, a.w}, {512, a.tokens}, make_scheduler, 512);
         };
@@ -176,16 +176,23 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
             // Halve KV traffic for short contexts. The wider block has
             // eight local rows, so its UB layout bounds each to 3072 keys.
             if (a.max_len <= 3072) {
-                select(std::integral_constant<uint32_t, 8>{});
+                select(std::integral_constant<uint32_t, 8>{}, std::false_type{});
                 return;
             }
         }
-        select(std::integral_constant<uint32_t, 4>{});
+        if constexpr (online && MatchPages) {
+            // Relative token IDs through 65535 fit in one halfword.
+            if (a.max_len <= 65536) {
+                select(std::integral_constant<uint32_t, 4>{}, std::false_type{});
+                return;
+            }
+        }
+        select(std::integral_constant<uint32_t, 4>{}, std::bool_constant<online>{});
     }
 }
 
 template <uint32_t T, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows, uint32_t Page, uint32_t Mode,
-          bool Compact64 = false, bool FullRate = false>
+          bool Compact64 = false, bool FullRate = false, bool MatchPages = false>
 __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released = false) {
     AscendC::InitSocState();
     // Q/W does not read compressor outputs. Gate its first FIX on the
@@ -290,7 +297,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     } else {
         decode_rows_ready<10>();
     }
-    decode_select<Page, Mode, T, Compact64, FullRate>(a);
+    decode_select<Page, Mode, T, Compact64, FullRate, MatchPages>(a);
 }
 
 } // namespace deep_gemm::index_prolog

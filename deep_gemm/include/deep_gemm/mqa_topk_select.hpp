@@ -162,16 +162,13 @@ __simd_callee__ inline uint32_t filter_positions(__ubuf__ uint16_t* src, __ubuf_
     return status[0] / sizeof(uint16_t);
 }
 
-template <bool Permuted = false, bool Blocks = false, bool Filtered = false>
-__simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ uint16_t* positions,
-                                             uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr,
-                                             __ubuf__ uint16_t* lows = nullptr, __ubuf__ uint16_t* highs = nullptr) {
+template <bool Filtered>
+__simd_callee__ inline void find_pivot(__ubuf__ uint16_t* src, uint32_t count, uint32_t k,
+                                      vector_uint16_t& pivot, vector_uint16_t& equal_quota) {
     const auto all = asc_create_mask_b16(PAT_ALL);
-    vector_uint16_t lo, hi, rank, upper, lower, preceding, equal_quota, pivot, one, zero;
+    vector_uint16_t lo, hi, rank, upper, lower, preceding;
     vector_uint8_t prefix, unused;
     asc_duplicate_scalar(rank, uint16_t(k), all);
-    asc_duplicate_scalar(one, uint16_t(1), all);
-    asc_duplicate_scalar(zero, uint16_t(0), all);
     asc_duplicate_scalar(prefix, uint8_t(0), asc_create_mask_b8(PAT_ALL));
     histogram<true, Filtered>(src, count, prefix, lo, hi);
     find_digit(upper, preceding, lo, hi, rank);
@@ -183,6 +180,17 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
     asc_sub(equal_quota, rank, preceding, all);
     asc_shiftleft_scalar(pivot, upper, int16_t(8), all);
     asc_or(pivot, pivot, lower, all);
+}
+
+template <bool Permuted = false, bool Blocks = false, bool Filtered = false, bool ShortOrder = false>
+__simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ uint16_t* positions,
+                                             uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr,
+                                             __ubuf__ uint16_t* lows = nullptr, __ubuf__ uint16_t* highs = nullptr) {
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t lo, hi, preceding, equal_quota, pivot, one, zero;
+    asc_duplicate_scalar(one, uint16_t(1), all);
+    asc_duplicate_scalar(zero, uint16_t(0), all);
+    find_pivot<Filtered>(src, count, k, pivot, equal_quota);
 
     if constexpr (Filtered) {
         static_assert(Blocks && Permuted);
@@ -191,7 +199,7 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
     }
     vector_uint16_t last_page;
     if constexpr (Permuted) {
-        tie_histogram<Blocks, Filtered>(src, count, order, lows, highs, pivot, lo, hi);
+        tie_histogram<Blocks, Filtered, ShortOrder>(src, count, order, lows, highs, pivot, lo, hi);
         find_digit(last_page, preceding, lo, hi, equal_quota);
         if constexpr (!Blocks)
             asc_storealign_1st(&order->cutoff, last_page);
@@ -355,8 +363,10 @@ __simd_vf__ inline void pack_all_blocks(__ubuf__ int32_t* dst, uint32_t valid, u
 template <bool Select, bool NegativePad = false, bool Permuted = false, bool Filtered = false>
 __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
                                  __ubuf__ int32_t* dst, uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
+    // Filtered rows use build_cached_order (at most eight logical pages).
+    // All priorities fit in the low histogram even when every score ties.
     if constexpr (Select)
-        select_positions<Permuted, true, Filtered>(keys, positions, count, k, order);
+        select_positions<Permuted, true, Filtered, Filtered>(keys, positions, count, k, order);
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t zero;
     asc_duplicate_scalar(zero, uint16_t(0), all);

@@ -103,3 +103,22 @@ def test_decode_c2_rejects_invalid_inputs(dg):
                 dict(cmp_kv_cache=cmp["cmp_kv_cache"][:-1]), dict(state_cache=cmp["state_cache"][:, :6])]:
         with pytest.raises((RuntimeError, ValueError)):
             dg.mega_full_index_decode_c2(**{**args, **cmp, **bad})
+
+
+@torch.inference_mode()
+def test_decode_c2_shared_pages(dg):
+    args, cmp = make_decode_case(dg, 1025, 64, False)
+    index, main = args["index_k_cache"], cmp["cmp_kv_cache"]
+    n, page = index.shape[:2]
+    packed = index.new_full((n, page * (68 + 288) + 64), 165)
+    args["index_k_cache"] = packed[:, :page * 68].view_as(index).copy_(index)
+    cmp["cmp_kv_cache"] = packed[:, page * 68:-64].view_as(main).copy_(main)
+    before, state = packed.clone(), cmp["state_cache"].clone()
+    for offset in (0, page * 68 - 4):
+        bad = packed[:, offset:offset + page * 288].view_as(main)
+        with pytest.raises((RuntimeError, ValueError)):
+            dg.mega_full_index_decode_c2(**args, **dict(cmp, cmp_kv_cache=bad))
+    assert torch.equal(before, packed)
+    assert torch.equal(state, cmp["state_cache"])
+    check_composition(dg, args, cmp)
+    assert torch.equal(before[:, -64:], packed[:, -64:])

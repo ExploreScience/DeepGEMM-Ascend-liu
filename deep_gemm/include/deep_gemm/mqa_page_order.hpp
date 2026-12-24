@@ -66,6 +66,51 @@ __simd_vf__ inline void build_cached_order(__ubuf__ PageOrder* order, __ubuf__ u
     order->pages = pages;
 }
 
+// Narrow paired rows have 3..32 pages. For m=65521 mod size,
+// page = ((m+1)*b - m*a) mod size. Bias into unsigned range.
+// The low 27 bits of x*ceil(2^27/size) give the exact remainder
+// after rescaling: x*(size-1) < 2^27 and size*2^27 < 2^32.
+template <uint32_t Size>
+__simd_callee__ inline uint32_t prefix_origin(uint32_t seed) {
+    constexpr uint32_t m = 65521u % Size;
+    constexpr uint32_t bias = ((65535u * m + Size - 1) / Size) * Size;
+    constexpr uint32_t radix = 1u << 27;
+    constexpr uint32_t inv = (radix + Size - 1) / Size;
+    static_assert((bias + (m + 1) * 65535u) * (Size - 1) < radix);
+    const uint32_t x = bias + (m + 1) * (seed >> 16) - m * (seed & 65535u);
+    return (((x * inv) & (radix - 1)) * Size) >> 27;
+}
+
+__simd_vf__ inline void build_prefix_order(__ubuf__ PageOrder* order, __ubuf__ uint16_t* keys,
+                                           uint32_t count) {
+    asc_mem_bar(VST_LD);
+    const uint32_t pages = (count + 2047) >> 11;
+    const uint32_t size = pages - 2;
+    const uint32_t seed = (score_bits(keys[0]) | (score_bits(keys[1]) << 16)) ^ count;
+    uint32_t page = 0, step = 1;
+    #define DG_PREFIX_CASE(N) case N: page = prefix_origin<N>(seed); step = N - (65537u * 65521u) % N; break
+    switch (size) {
+        DG_PREFIX_CASE(1);  DG_PREFIX_CASE(2);  DG_PREFIX_CASE(3);  DG_PREFIX_CASE(4);  DG_PREFIX_CASE(5);
+        DG_PREFIX_CASE(6);  DG_PREFIX_CASE(7);  DG_PREFIX_CASE(8);  DG_PREFIX_CASE(9);  DG_PREFIX_CASE(10);
+        DG_PREFIX_CASE(11); DG_PREFIX_CASE(12); DG_PREFIX_CASE(13); DG_PREFIX_CASE(14); DG_PREFIX_CASE(15);
+        DG_PREFIX_CASE(16); DG_PREFIX_CASE(17); DG_PREFIX_CASE(18); DG_PREFIX_CASE(19); DG_PREFIX_CASE(20);
+        DG_PREFIX_CASE(21); DG_PREFIX_CASE(22); DG_PREFIX_CASE(23); DG_PREFIX_CASE(24); DG_PREFIX_CASE(25);
+        DG_PREFIX_CASE(26); DG_PREFIX_CASE(27); DG_PREFIX_CASE(28); DG_PREFIX_CASE(29); DG_PREFIX_CASE(30);
+    }
+    #undef DG_PREFIX_CASE
+    #pragma unroll 1
+    for (uint32_t i = 0; i < size; ++i) {
+        order->priority[page] = uint16_t(i + (i != 0));
+        page += step;
+        if (page >= size)
+            page -= size;
+    }
+    order->priority[size] = uint16_t(pages - 1);
+    order->priority[size + 1] = 1;
+    order->tail = (count - 2048 + 127) & ~127u;
+    order->pages = pages;
+}
+
 // Build the inverse permutation once, before the first online compaction.
 // In the block selector the seed instead comes from the reduced block scores.
 __simd_vf__ inline void build_page_order(__ubuf__ PageOrder* order, __ubuf__ uint16_t* keys,
@@ -135,7 +180,7 @@ __simd_callee__ inline void page_priority(vector_uint16_t& result, __ubuf__ Page
 // Count ties by logical page. Bin 255 also absorbs non-ties: it is the
 // final possible page, so its extra entries cannot change the selected
 // page or the population of the preceding bins.
-template <bool Blocks, bool Filtered>
+template <bool Blocks, bool Filtered, bool ShortOrder = false>
 __simd_callee__ inline void tie_histogram(__ubuf__ uint16_t* src, uint32_t count,
                                          __ubuf__ PageOrder* order, __ubuf__ uint16_t* lows,
                                          __ubuf__ uint16_t* highs, vector_uint16_t pivot,
@@ -167,7 +212,9 @@ __simd_callee__ inline void tie_histogram(__ubuf__ uint16_t* src, uint32_t count
         uint32_t n = count - off < 128 ? count - off : 128;
         const auto live = asc_update_mask_b8(n);
         asc_cumulative_histogram_bin0(lo, ranks, live);
-        asc_cumulative_histogram_bin1(hi, ranks, live);
+        // At most 65536 keys / 2048 keys per page on the narrow paired path.
+        if constexpr (!ShortOrder)
+            asc_cumulative_histogram_bin1(hi, ranks, live);
     }
 }
 } // namespace deep_gemm::mqa_topk

@@ -4,6 +4,22 @@
 
 namespace deep_gemm::index_prolog {
 
+// DeepInfer allocates disjoint Index K and main KV slices within each physical
+// block. With equal byte pitches, checking one period proves all pages disjoint.
+static bool separate_cache_pages(const torch::Tensor& main, const torch::Tensor& index) {
+    if (!main.is_alias_of(index))
+        return true;
+    if (main.scalar_type() != torch::kByte || index.scalar_type() != torch::kByte ||
+        main.dim() != 4 || index.dim() != 4 || main.size(1) != index.size(1) ||
+        (main.size(1) != 64 && main.size(1) != 128) ||
+        main.stride(0) != index.stride(0) || main.stride(0) <= 0)
+        return false;
+    const int64_t pitch = main.stride(0);
+    const auto offset = (main.storage_offset() - index.storage_offset()) % pitch;
+    const auto gap = offset < 0 ? offset + pitch : offset;
+    return gap >= 68 * index.size(1) && pitch - gap >= 288 * main.size(1);
+}
+
 static std::pair<torch::Tensor, torch::Tensor> decode_c2(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
@@ -25,7 +41,7 @@ static std::pair<torch::Tensor, torch::Tensor> decode_c2(
     // Mutable buffers are live across both stages. Reject storage aliases
     // before either stage can change state.
     DJ_HOST_ASSERT(!state_cache.is_alias_of(cmp_kv_cache) && !state_cache.is_alias_of(index_k_cache) &&
-                   !cmp_kv_cache.is_alias_of(index_k_cache));
+                   separate_cache_pages(cmp_kv_cache, index_k_cache));
     for (const auto* dst : {&state_cache, &cmp_kv_cache, &index_k_cache}) {
         for (const auto* src : {&x, &qr, &wqb, &ww,
                                 &descale_qr, &descale_wqb, &rope_sin, &rope_cos, &wk, &norm_weight,
@@ -83,7 +99,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     };
     check_dst(cmp_kv_cache);
     check_dst(index_k_cache);
-    DJ_HOST_ASSERT(!cmp_kv_cache.is_alias_of(index_k_cache));
+    DJ_HOST_ASSERT(separate_cache_pages(cmp_kv_cache, index_k_cache));
     if (state_cache) {
         check_dst(*state_cache);
         DJ_HOST_ASSERT(!state_cache->is_alias_of(cmp_kv_cache) && !state_cache->is_alias_of(index_k_cache));
@@ -103,6 +119,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
 
 static void register_decode_c2(pybind11::module_& m) {
     namespace py = pybind11;
+    m.attr("mega_full_index_shared_pages") = true;
     m.def("mega_full_index_decode_c2", &decode_c2, R"doc(
 Fixed NextN C2 + index K/QW + paged MQA + sorted TopK on Ascend 950 (32 Cubes).
 Returns (logical_topk_indices, pre_rope_kv). Updates state_cache, cmp_kv_cache

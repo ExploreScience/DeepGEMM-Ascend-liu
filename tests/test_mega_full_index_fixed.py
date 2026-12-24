@@ -7,6 +7,34 @@ from test_index_prolog import dg
 from test_index_prolog_paged_mqa_logits_topk import inputs
 
 
+def prefix_topk(dg, args, cache, length, group, page):
+    """Decode prompt preparation resolves cutoff ties in DeepSelect page order."""
+    keys = ("x", "qr", "wqb", "ww", "descale_qr", "descale_wqb", "rope_sin", "rope_cos", "softmax_scale")
+    q, sf, weights = dg.indexer_prologue_qw(**{key: args[key] for key in keys})
+    raw = cache.cpu().reshape(-1, page * 68)
+    outputs = []
+    for start in range(0, len(q), group):
+        rows = slice(start, start + group)
+        blocks = raw[args["block_table"][start].cpu().long()]
+        data = blocks[:, :page * 64].contiguous().view(torch.int8).reshape(-1, 64)[:length]
+        scales = blocks[:, page * 64:].contiguous().view(torch.int16).reshape(-1, 2)[:length]
+        query = (q[rows].view(torch.int8), sf[rows].view(torch.int16).reshape(-1, 2))
+        lens = args["context_lens"][rows].flatten()
+        inputs = (query, (data.npu(), scales.npu()), weights[rows].bfloat16(), torch.zeros_like(lens), lens)
+        try:
+            from deep_select.interface import topk
+        except ModuleNotFoundError:
+            # The dense global-index path also uses page order. A single sequence has offset zero.
+            ids = dg.fp8_fp4_mqa_logits_topk(*inputs, max_seqlen_k=65536, topk=512, return_global_indices=True)
+            ids.masked_fill_(ids == -1, torch.iinfo(torch.int32).max)
+        else:
+            logits = dg.fp8_fp4_mqa_logits(*inputs, max_seqlen_k=65536)
+            _, ids = topk(logits, 512, sorted=False, end=lens, indices_type=torch.int32,
+                          sorted_index=True, return_value=False)
+        outputs.append(ids)
+    return torch.cat(outputs)
+
+
 @pytest.mark.parametrize("path,batch,length,page", [
     ("decode_c1", 16, 4096, 64),
     ("decode_c1", 16, 32771, 64),
@@ -33,17 +61,27 @@ from test_index_prolog_paged_mqa_logits_topk import inputs
     ("prefill_c2", 1, 8191, 128),
     ("prefill_c2", 1, 8192, 64),
     ("prefill_c2", 1, 8193, 64),
+    ("prefill_c2", 1, 32768, 64),
     ("prefill_c2", 4, 1024, 128),
     ("prefill_c2", 16, 128, 64),
 ])
-@torch.inference_mode()
 def test_fixed_index(dg, path, batch, length, page):
+    check_fixed_index(dg, path, batch, length, page)
+
+
+@pytest.mark.parametrize("length", [6144, 32768])
+def test_prefill_c2_flat_scores(dg, length):
+    check_fixed_index(dg, "prefill_c2", 1, length, 64, ties=True)
+
+
+@torch.inference_mode()
+def check_fixed_index(dg, path, batch, length, page, ties=False):
     prefill = path.startswith("prefill")
     ratio = 2 if path.endswith("c2") else 1
     t = 4096 if prefill else 96
     rows = t // ratio
     group = t // batch
-    _, _, _, _, a, _, _ = inputs(dg, t, rows, length, page, group, 512)
+    _, _, _, _, a, _, _ = inputs(dg, t, rows, length, page, group, 512, ties=ties)
     del a["latent"]
     a["x"] = a["x"][:t].contiguous()
     gen = torch.Generator().manual_seed(2600 + length)
@@ -82,6 +120,8 @@ def test_fixed_index(dg, path, batch, length, page):
         cu_compressed_seqlens=c.get("cu_compressed_seqlens", c.get("cu_seqlens")),
         cmp_ratio=ratio, start_pos_is_cu_k=ratio == 2)
     topk, _ = dg.index_prolog_paged_mqa_logits_topk(**dict(a, latent=ref, index_k_cache=index))
+    if path == "prefill_c2" and length > 4096:
+        topk = prefix_topk(dg, a, index, length, group, page)
     got, latent = getattr(dg, "mega_full_index_" + path)(**a, **c)
     pairs = [(latent, ref), (c["cmp_kv_cache"], main), (a["index_k_cache"], index), (got, topk)]
     if state is not None:

@@ -200,7 +200,7 @@ template <
     bool kShortRing = false, uint32_t kCandidateBlock = 0,
     bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
     bool kGlobalIndices = false, bool kPairOnline = false, bool kCompact512 = false, bool kBypassShortRows = false,
-    bool kPrefillC2Bands = false
+    bool kPrefillC2Bands = false, bool kMatchPages = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -279,7 +279,10 @@ __aicore__ inline void mqa_logits_core_impl(
                                        kNumQTokensPerTile == 2 && kNumQHTilesPerBlock == 8));
     static_assert(!kCompact512 || (kIsPaged && kSelect && kCompact && kRing && !kOnline &&
                                    !kCandidateBlock && MAD_M == 64 && SPLIT_KV == 512));
-    constexpr uint32_t kUBBudgetBytes = (kPairOnline || kCompact512 ? 208 : 248) * 1024;
+    // Only the four-tile Prefill C2 layout needs a full row of candidate
+    // IDs. Its two FIX slots and packed DMA sources fit the mixed UB limit.
+    constexpr bool kCompactFilter = kMatchPages && kCompact512 && kNumQHTilesPerBlock == 4;
+    constexpr uint32_t kUBBudgetBytes = kCompactFilter ? 224 * 1024 : (kPairOnline || kCompact512 ? 208 : 248) * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
     // Fixed Decode has three queries per Cube. Give SF packing to the
     // single-row AIV so its peer can reduce and select two rows uninterrupted.
@@ -322,14 +325,16 @@ __aicore__ inline void mqa_logits_core_impl(
         (kRing && !kIsPaged && !kShortRing ? 32768u : 8192u);
     constexpr uint32_t kLocalRows = kNumQTokensPerBlock / 2;
     constexpr uint32_t kPositionsOffset = kSelectionOffset + kLocalRows * kRowCapacity * sizeof(uint16_t);
-    // Fixed TopK emits exactly 512 positions, even when scanning 8192 keys.
-    // Keep both score slots and all four local rows intact.
-    constexpr uint32_t kPositionCount = kCachedCandidates ? kRowCapacity + mqa_online::k :
+    // Keep the first 512 positions for winners. Every key may survive the
+    // pivot on a flat row, so filtered selection also needs a full row.
+    constexpr uint32_t kPositionCount = (kCachedCandidates || kCompactFilter) ? kRowCapacity + mqa_online::k :
         kCompact512 ? 512u : mqa_topk::kCapacity;
     constexpr uint32_t kOutputCount = kCompact512 ? kLocalRows * 512u : mqa_topk::kMaxK;
     constexpr uint32_t kPackedOffset = kPositionsOffset + kPositionCount * sizeof(uint16_t);
     static_assert(!kSelect || kCompact || kSelectionOffset + MQATopKState::kBytes <= kUBBudgetBytes, "TopK UB overflow");
-    using OnlineRow = mqa_online::RowFor<kWideIndices, kGlobalIndices>;
+    constexpr bool kPageOnline = kMatchPages && kPairOnline;
+    constexpr bool kPagePair = kPageOnline && !kWideIndices;
+    using OnlineRow = std::conditional_t<kPagePair, mqa_online::PrefixRow, mqa_online::RowFor<kWideIndices, kGlobalIndices>>;
     using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
     constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(OnlineRow);
     // Include the final partial block, then round the UB row to 256 keys.
@@ -345,7 +350,9 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kCandidateOffset = aligned(kOnlineScratchOffset +
         (sizeof(OnlineScratch) > kPositionBytes ? sizeof(OnlineScratch) : kPositionBytes), 256u);
     constexpr uint32_t kBlockPacked = kCandidateOffset + kLocalRows * sizeof(CandidateRow);
-    static_assert(!kGlobalIndices || kCandidateBlock ||
+    static_assert(!kMatchPages || kCompact512 || kPairOnline);
+    constexpr bool kOrderedOnline = kCandidateBlock || kGlobalIndices || kPageOnline;
+    static_assert(!kOrderedOnline || kCandidateBlock ||
                   kCandidateOffset + kLocalRows * sizeof(mqa_topk::PageOrder) <= kUBBudgetBytes);
     const auto token_order = [&](uint32_t local) __aicore__ {
         if constexpr (kCandidateBlock)
@@ -867,7 +874,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
                 for (uint32_t q_token_idx = 0; q_token_idx < desc.num_q_tokens_in_tile;)
                     q_token_idx += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV,
-                                                              (kCandidateBlock || kGlobalIndices) ? SPLIT_KV : 0u>(
+                                                              kOrderedOnline ? SPLIT_KV : 0u>(
                         ub_accum[slot].ptr(), weight, lines + q_token_idx * SPLIT_KV,
                         q_token_idx, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
                 // FIX can refill this score slot while the selectors read the
@@ -884,17 +891,30 @@ __aicore__ inline void mqa_logits_core_impl(
                         // The reduction has consumed the score tile. FIX can refill it
                         // while online selection reads only the separate logits buffer.
                         set_intra_block(PIPE_V, sub_id, 2u * slot);
+                    }
+                    if constexpr (kPairOnline && (!kPageOnline || kPagePair)) {
                         // Whole-row paged attention always starts at logical key zero.
                         // Pass two independent counts in one scalar to the VF.
                         uint32_t counts = 0;
                         for (uint32_t r = 0; r < desc.num_q_tokens_in_tile; ++r) {
-                            const auto end = min(desc.kv_idx + desc.actual_kv,
-                                                 scheduler.get_kv_token_end(desc.q_idx + r));
-                            if (end > desc.kv_idx)
-                                counts |= (end - desc.kv_idx) << (16 * r);
+                            const auto total = scheduler.get_kv_token_end(desc.q_idx + r);
+                            const auto end = min(desc.kv_idx + desc.actual_kv, total);
+                            if (end <= desc.kv_idx)
+                                continue;
+                            uint32_t field = end - desc.kv_idx;
+                            if constexpr (kPagePair) {
+                                static_assert(kLocalRows <= 32 && SPLIT_KV == 512);
+                                if (total > 4096) {
+                                    const uint32_t local = local_tile * 2 + r;
+                                    if (desc.kv_idx == 1024)
+                                        mqa_topk::build_prefix_order(token_order(local), rows[local].keys, total);
+                                    field |= 0x8000u | (local << 10);
+                                }
+                            }
+                            counts |= field << (16 * r);
                         }
                         if (counts)
-                            mqa_online::consume_pair<kWideIndices, kOnlineScratchOffset>(
+                            mqa_online::consume_pair<kWideIndices, kOnlineScratchOffset, kPagePair ? kCandidateOffset : 0>(
                                 rows + local_tile * 2, lines, counts, desc.kv_idx);
                         continue;
                     }
@@ -905,12 +925,12 @@ __aicore__ inline void mqa_logits_core_impl(
                         if (end > begin) {
                             const uint32_t local = local_tile * kNumQTokensPerTile + r;
                             auto* line = lines + r * SPLIT_KV;
-                            if constexpr (kCandidateBlock || kGlobalIndices) {
+                            if constexpr (kOrderedOnline) {
                                 auto* order = token_order(local);
                                 const uint32_t total = scheduler.get_kv_token_end(desc.q_idx + r) - start;
                                 if constexpr (kBoundedDense)
                                     ascendc_assert(total <= kCandidateKV, "MQA row exceeds declared bound");
-                                if (total > 4096) {
+                                if (total > 4096 && (!kPageOnline || total <= 256u * 2048)) {
                                     // The seed is still at the front of the bank until the first
                                     // compaction. Build once, even for an unaligned one-token head.
                                     if (begin - start <= 1024 && end - start > 1024)
@@ -1170,11 +1190,11 @@ __aicore__ inline void mqa_logits_core_impl(
                                 continue;
                         auto* token_row = rows + (tile / 2) * kNumQTokensPerTile + r;
                         auto* dst = indices + static_cast<uint64_t>(q_idx) * logits.stride_outer;
-                        if constexpr (kCandidateBlock || kGlobalIndices) {
+                        if constexpr (kOrderedOnline && !kPagePair) {
                             const auto begin = scheduler.get_kv_token_begin(q_idx);
                             const auto end = scheduler.get_kv_token_end(q_idx);
                             const auto local = (tile / 2) * kNumQTokensPerTile + r;
-                            if (end > begin && end - begin > 4096)
+                            if (end > begin && end - begin > 4096 && (!kPageOnline || end - begin <= 256u * 2048))
                                 mqa_online::finish<kWideIndices, true, kGlobalIndices>(token_row, tmp, dst, token_order(local), begin);
                             else
                                 mqa_online::finish<kWideIndices, false, kGlobalIndices>(token_row, tmp, dst, nullptr, begin);
@@ -1186,11 +1206,18 @@ __aicore__ inline void mqa_logits_core_impl(
                                     reinterpret_cast<__ubuf__ int32_t*>(kBlockPacked),
                                     candidates + static_cast<uint64_t>(q_idx) * block_topk, count, block_topk, &row->order);
                             }
-                    } else if constexpr (kPairOnline) {
+                        } else if constexpr (kPairOnline) {
                             // Reuse this row's dead key storage for DMA. The next
                             // row has independent keys and can start immediately.
                             static_assert(sizeof(token_row->keys) >= 512 * sizeof(int32_t));
-                            mqa_online::pack<kWideIndices, false, false, true>(token_row, tmp);
+                            if constexpr (kPagePair) {
+                                if (scheduler.get_kv_token_end(q_idx) > 4096)
+                                    mqa_online::pack<false, true, false, true>(token_row, tmp, token_order((tile / 2) * 2 + r));
+                                else
+                                    mqa_online::pack<false, false, false, true>(token_row, tmp);
+                            } else {
+                                mqa_online::pack<kWideIndices, false, false, true>(token_row, tmp);
+                            }
                             asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
                             asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
                             constexpr uint32_t bytes = 512 * sizeof(int32_t);
@@ -1244,7 +1271,14 @@ __aicore__ inline void mqa_logits_core_impl(
                             if constexpr (kCompact512) {
                                 // Use disjoint DMA sources while packing the next row.
                                 auto* out = packed + ((tile / 2) * kNumQTokensPerTile + r) * 512;
-                                if (count > 512)
+                                if constexpr (kMatchPages && kRowCapacity > 4096) {
+                                    static_assert(kCompactFilter, "Compact Page selection needs candidate storage");
+                                    // Direct compact reductions leave the logits staging area free.
+                                    // Each row consumes its permutation before the next row starts.
+                                    static_assert(sizeof(mqa_topk::PageOrder) <= kNumQTokensPerTile * SPLIT_KV * sizeof(bfloat16_t));
+                                    auto* order = reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(ub_logits.ptr());
+                                    mqa_topk::prepare_row<false, true, true>(row, positions, out, count, 512, order);
+                                } else if (count > 512)
                                     mqa_topk::pack_row<true>(row, positions, out, count, 512);
                                 else
                                     mqa_topk::pack_row<false>(row, positions, out, count, 512);
