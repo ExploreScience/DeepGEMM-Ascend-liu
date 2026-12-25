@@ -83,6 +83,21 @@ def test_decode_c1_yoco_candidates(dg, length, page, block, width, ties):
     check_fixed_index(dg, "decode_c1", 16, length, page, ties, (block, width))
 
 
+@pytest.mark.parametrize("batch,length,page,block,width,ties", [
+    (1, 4096, 128, 8, 2048, False),
+    (1, 65542, 128, 8, 2048, True),
+    (4, 8193, 64, 16, 512, False),
+    (16, 256, 64, 8, 2048, False),
+    (16, 512, 64, 8, 64, True),
+    (16, 513, 64, 8, 72, False),
+    (16, 513, 64, 8, 64, True),
+    (4, 1024, 128, 8, 128, True),
+    (4, 1025, 128, 8, 128, False),
+])
+def test_prefill_c1_yoco_candidates(dg, batch, length, page, block, width, ties):
+    check_fixed_index(dg, "prefill_c1", batch, length, page, ties, (block, width))
+
+
 @torch.inference_mode()
 def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None):
     prefill = path.startswith("prefill")

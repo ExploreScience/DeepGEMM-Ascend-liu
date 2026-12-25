@@ -77,7 +77,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
     uint32_t candidate_block_size) {
-    DJ_HOST_ASSERT(!Prefill || (!kv_hidden && !candidate_blocks && !candidate_block_size));
+    DJ_HOST_ASSERT(Ratio == 1 || (!kv_hidden && !candidate_blocks && !candidate_block_size));
     const auto& source = kv_hidden ? *kv_hidden : x;
     DJ_HOST_ASSERT(source.sizes() == x.sizes() && source.device() == x.device() &&
                    source.scalar_type() == x.scalar_type() && source.is_contiguous());
@@ -116,7 +116,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     }
     const auto starts = Prefill && Ratio == 1 ? cu_seqlens->narrow(0, 0, cu_seqlens->numel() - 1) : *start_pos;
     const auto cmp = mega_compressor::prepare(
-        Prefill ? x : source.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
+        Prefill ? source : source.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
         slots, cmp_cos_sin_cache, cmp_kv_cache, state_block_table, cu_seqlens, std::nullopt,
         Ratio == 1 ? cu_seqlens : cu_compressed_seqlens, Ratio, norm_eps, false, std::nullopt, std::nullopt,
         false, Ratio == 2, false, false);
@@ -149,6 +149,7 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
           py::arg("schedule_meta") = py::none());
     m.attr("mega_full_index_decode_c1_candidates") = true;
+    m.attr("mega_full_index_prefill_c1_candidates") = true;
     const auto bind = [&](const char* name, auto fn) {
         m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV.",
               py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),

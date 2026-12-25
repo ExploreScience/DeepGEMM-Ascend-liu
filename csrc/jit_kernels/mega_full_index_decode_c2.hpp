@@ -19,7 +19,11 @@ static void launch_decode_c2(
     const auto name = !fixed_ratio ? "mega_full_index_decode_c2" :
                       !prefill ? "mega_full_index_decode_c1" :
                       fixed_ratio == 1 ? "mega_full_index_prefill_c1" : "mega_full_index_prefill_c2";
-    // Specialize only the short C1 batch. Other shapes retain their original JIT source.
+    // When all logical blocks fit, the block output is independent of logits.
+    // Keep the online selector for long rows and for any truncated block list.
+    if (prefill && fixed_ratio == 1 && candidate_block_size && max_len <= 4096 &&
+        max_len <= block_topk * candidate_block_size)
+        mode = max_len <= 512 ? 4u : 1u;
     const bool short_c1 = prefill && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
                           page == 64 && mode == 1 && trig.size(1) == 64 && max_len <= 1024;
     const auto code = std::format(R"(
@@ -29,7 +33,8 @@ static void __instantiate() {{
         {}, {}, {}, {}, {}, {}, {}{}>);
 }}
 )", name, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
-    candidate_block_size ? std::format(", {}", candidate_block_size) : (short_c1 ? ", true" : ""));
+    candidate_block_size ? std::format(", {}{}", prefill ? (short_c1 ? "true, " : "false, ") : "", candidate_block_size)
+                         : (short_c1 ? ", true" : ""));
     // Match the compressor's reduction and VF compilation policy.
     deep_jit::Ascend::CompilerOptions flags{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

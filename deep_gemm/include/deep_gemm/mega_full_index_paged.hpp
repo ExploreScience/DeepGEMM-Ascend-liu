@@ -297,8 +297,36 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     } else {
         decode_rows_ready<10>();
     }
-    if constexpr (CandidateBlock) {
-        static_assert(T == 96 && Mode == 0);
+    if constexpr (CandidateBlock && Mode != 0) {
+        static_assert(T == 4096 && (Mode == 1 || Mode == 4));
+        // The host proved that every block fits. Mode 4 also skips Q/W
+        // and token scoring. Both paths still update main and Index K.
+        decode_select<Page, Mode, T, Compact64, FullRate, MatchPages>(a);
+        if DG_IS_AIV {
+            // Reuse drained score storage. Eight logical rows occupy at
+            // most 128 KiB, including the -1 padding of every output row.
+            constexpr uint32_t batch = 8;
+            auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
+            auto* lengths = decode_ptr<uint32_t>(a.lengths);
+            auto* blocks = decode_ptr<int32_t>(a.candidates);
+            const uint32_t bytes = batch * a.block_topk * sizeof(int32_t);
+            for (uint32_t base = (2 * block_idx + asc_get_sub_block_id()) * batch;
+                 base < T; base += 64 * batch) {
+                for (uint32_t i = 0; i < batch; ++i) {
+                    const uint32_t count = ceil_div(min(lengths[base + i], a.max_len), CandidateBlock);
+                    mqa_topk::pack_row<false, true>(nullptr, nullptr, packed + i * a.block_topk,
+                                                    count, a.block_topk);
+                }
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
+                asc_copy_ub2gm_align(blocks + base * a.block_topk, packed, 1, bytes,
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
+                asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
+                asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID7);
+            }
+        }
+    } else if constexpr (CandidateBlock) {
+        static_assert((T == 96 || T == 4096) && Mode == 0);
         // Keep logical token IDs and per-request block IDs in separate GM outputs.
         run_mqa_candidate_topk<32, Page, CandidateBlock, true, false, 0, false, 16640>(
             T, a.max_len, a.block_topk, 32, a.table_stride, a.page_stride,

@@ -71,7 +71,7 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
     if (compressor) {
         DJ_HOST_ASSERT(h == 512 && topk == 512 && blocks == 32);
         if (candidate_blocks) {
-            DJ_HOST_ASSERT(t == 96 && fixed_ratio == 1 && max_context_len <= 16640u * candidate_block_size);
+            DJ_HOST_ASSERT(fixed_ratio == 1 && max_context_len <= 16640u * candidate_block_size);
         }
         DJ_HOST_ASSERT((t == 96 && s == 96 && schedule.rows && schedule.rows <= 8) ||
                        (t == 4096 && fixed_ratio && s * fixed_ratio == t));
