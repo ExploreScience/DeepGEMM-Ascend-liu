@@ -192,7 +192,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
 }
 
 template <uint32_t T, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows, uint32_t Page, uint32_t Mode,
-          bool Compact64 = false, bool FullRate = false, bool MatchPages = false>
+          bool Compact64 = false, bool FullRate = false, bool MatchPages = false, uint32_t CandidateBlock = 0>
 __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released = false) {
     AscendC::InitSocState();
     // Q/W does not read compressor outputs. Gate its first FIX on the
@@ -297,7 +297,17 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     } else {
         decode_rows_ready<10>();
     }
-    decode_select<Page, Mode, T, Compact64, FullRate, MatchPages>(a);
+    if constexpr (CandidateBlock) {
+        static_assert(T == 96 && Mode == 0);
+        // Keep logical token IDs and per-request block IDs in separate GM outputs.
+        run_mqa_candidate_topk<32, Page, CandidateBlock, true, false, 0, false, 16640>(
+            T, a.max_len, a.block_topk, 32, a.table_stride, a.page_stride,
+            decode_ptr<uint8_t>(a.q), decode_ptr<uint8_t>(a.cache), decode_ptr<int16_t>(a.q_sf), nullptr,
+            decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),
+            decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates));
+    } else {
+        decode_select<Page, Mode, T, Compact64, FullRate, MatchPages>(a);
+    }
 }
 
 } // namespace deep_gemm::index_prolog

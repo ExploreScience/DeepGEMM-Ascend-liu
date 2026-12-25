@@ -74,8 +74,17 @@ def test_prefill_c2_flat_scores(dg, length):
     check_fixed_index(dg, "prefill_c2", 1, length, 64, ties=True)
 
 
+@pytest.mark.parametrize("length,page,block,width,ties", [
+    (65542, 128, 8, 2048, False),
+    (65542, 128, 8, 2048, True),
+    (513, 64, 16, 512, False),
+])
+def test_decode_c1_yoco_candidates(dg, length, page, block, width, ties):
+    check_fixed_index(dg, "decode_c1", 16, length, page, ties, (block, width))
+
+
 @torch.inference_mode()
-def check_fixed_index(dg, path, batch, length, page, ties=False):
+def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None):
     prefill = path.startswith("prefill")
     ratio = 2 if path.endswith("c2") else 1
     t = 4096 if prefill else 96
@@ -113,8 +122,15 @@ def check_fixed_index(dg, path, batch, length, page, ties=False):
     index = a["index_k_cache"].clone()
     direct = index.clone() if prefill else None
     state = c["state_cache"].clone() if ratio == 2 else None
+    source = a["x"]
+    if candidate:
+        block, width = candidate
+        source = torch.randn(t, 5120, generator=gen).bfloat16().npu()
+        c["kv_hidden"] = source
+        blocks = torch.full((t, width), -9, device="npu", dtype=torch.int32)
+        a.update(candidate_blocks=blocks, candidate_block_size=block)
     ref = dg.mega_compressor(
-        a["x"] if prefill else a["x"].view(96, 1, 5120), c["wkv"], c.get("wgate"), state,
+        source if prefill else source.view(96, 1, 5120), c["wkv"], c.get("wgate"), state,
         c["cmp_norm_weight"], c.get("start_pos", cu[:-1] * group), a["positions"], a["slots"],
         trig, main, state_block_table=c.get("state_block_table"), cu_seqlens=c.get("cu_seqlens"),
         cu_compressed_seqlens=c.get("cu_compressed_seqlens", c.get("cu_seqlens")),
@@ -122,8 +138,13 @@ def check_fixed_index(dg, path, batch, length, page, ties=False):
     topk, _ = dg.index_prolog_paged_mqa_logits_topk(**dict(a, latent=ref, index_k_cache=index))
     if path == "prefill_c2" and length > 4096:
         topk = prefix_topk(dg, a, index, length, group, page)
+    if candidate:
+        expected_blocks = blocks.clone()
+        blocks.fill_(-8)
     got, latent = getattr(dg, "mega_full_index_" + path)(**a, **c)
     pairs = [(latent, ref), (c["cmp_kv_cache"], main), (a["index_k_cache"], index), (got, topk)]
+    if candidate:
+        pairs.append((blocks, expected_blocks))
     if state is not None:
         pairs.append((c["state_cache"], state))
     if direct is not None:

@@ -69,12 +69,15 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
     const uint32_t stride = align(topk, 8u);
     auto tokens = torch::empty_strided({t, topk}, {stride, 1}, qr.options().dtype(torch::kInt));
     if (compressor) {
-        DJ_HOST_ASSERT(h == 512 && topk == 512 && blocks == 32 && !candidate_blocks && !candidate_block_size);
+        DJ_HOST_ASSERT(h == 512 && topk == 512 && blocks == 32);
+        if (candidate_blocks) {
+            DJ_HOST_ASSERT(t == 96 && fixed_ratio == 1 && max_context_len <= 16640u * candidate_block_size);
+        }
         DJ_HOST_ASSERT((t == 96 && s == 96 && schedule.rows && schedule.rows <= 8) ||
                        (t == 4096 && fixed_ratio && s * fixed_ratio == t));
         launch_decode_c2(*compressor, a, wqb, ww, wk, norm_weight, cos_sin_cache, index_k_cache,
-                         context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, mode,
-                         softmax_scale, eps, max_context_len, fixed_ratio, t);
+                         context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, block_topk ? 0u : mode,
+                         softmax_scale, eps, max_context_len, fixed_ratio, t, candidate_blocks, candidate_block_size, block_topk);
         return {tokens, index_k_cache};
     }
     const auto code = std::format(R"(

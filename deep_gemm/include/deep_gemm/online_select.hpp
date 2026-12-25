@@ -38,6 +38,11 @@ struct alignas(32) WideRow : Row {
     uint16_t upper_indices[kCapacity];
 };
 
+// A paged 512-token tile never crosses a 16-bit index boundary.
+struct alignas(32) DecodeRow : WideRow {
+    uint32_t pending[8];
+};
+
 struct alignas(32) WideScratch : Scratch {
     uint16_t upper_indices[k];
 };
@@ -69,7 +74,7 @@ __simd_vf__ inline void reset(__ubuf__ RowT* row) {
     asc_duplicate_scalar(threshold, uint16_t(0xffff), asc_create_mask_b16(PAT_ALL));
     asc_storealign_1st(row->threshold, threshold);
     row->count = 0;
-    if constexpr (std::is_same_v<RowT, PrefixRow>)
+    if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>)
         row->pending[0] = 0;
     asc_mem_bar(VST_VLD);
 }
@@ -191,7 +196,7 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
         }
     }
     uint32_t kept = row->count;
-    if constexpr (std::is_same_v<RowT, PrefixRow>) {
+    if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>) {
         asc_mem_bar(VST_LD);
         kept += row->pending[0] / sizeof(uint16_t);
     }
@@ -218,6 +223,47 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t threshold, flip, zero, position;
     asc_loadalign_brc(threshold, row->threshold);
+    if constexpr (std::is_same_v<RowT, DecodeRow> && MatchPages) {
+        // Keep the squeeze count in UB until the next visit to this row.
+        // The same mask must compact all three fields in logical order.
+        vector_bool keep[4];
+        vector_store_unalign ks, ls, hs;
+        auto* kd = row->keys + kept;
+        auto* ld = row->indices + kept;
+        auto* hd = row->upper_indices + kept;
+        uint32_t left = count;
+        asc_squeeze_and_storeunalign_init();
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            vector_uint16_t key, packed;
+            auto active = asc_update_mask_b16(left);
+            asc_loadalign(key, raw + j * kLanes);
+            asc_le(keep[j], key, threshold, active);
+            asc_squeeze_and_storeunalign(kd, packed, ks, key, keep[j]);
+        }
+        asc_squeeze_and_storeunalign_finalize(kd, ks);
+        asc_squeeze_and_storeunalign_init();
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            vector_uint16_t low, packed;
+            asc_arange(reinterpret_cast<vector_int16_t&>(low), int16_t(relative_base + j * kLanes));
+            asc_squeeze_and_storeunalign(ld, packed, ls, low, keep[j]);
+        }
+        asc_squeeze_and_storeunalign_finalize(ld, ls);
+        vector_uint16_t high;
+        asc_duplicate_scalar(high, uint16_t(relative_base >> 16), all);
+        asc_squeeze_and_storeunalign_init();
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            vector_uint16_t packed;
+            asc_squeeze_and_storeunalign(hd, packed, hs, high, keep[j]);
+        }
+        asc_squeeze_and_storeunalign_finalize(hd, hs);
+        asc_storealign_squeeze_status(row->pending);
+        row->count = kept;
+        asc_mem_bar(VST_VLD);
+        return;
+    }
     if constexpr (ShortOrder) {
         // Both fields use the same mask. Prune before storing either one,
         // without a scalar count round trip followed by a gather.
@@ -408,7 +454,7 @@ __simd_vf__ inline void pack(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
                             __ubuf__ mqa_topk::PageOrder* order = nullptr, uint32_t start = 0) {
     static_assert(!Final || !Global);
     uint32_t valid = row->count;
-    if constexpr (std::is_same_v<RowT, PrefixRow>) {
+    if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>) {
         asc_mem_bar(VST_LD);
         valid += row->pending[0] / sizeof(uint16_t);
     }

@@ -13,6 +13,8 @@ struct DecodeC2Args {
     uint64_t pages, page_stride, w_stride, trig_stride;
     uint32_t k_begin, table_stride, max_len;
     float scale, eps_hi, eps_lo;
+    uintptr_t candidates;
+    uint32_t block_topk;
 };
 static_assert(sizeof(DecodeC2Args) <= 512);
 

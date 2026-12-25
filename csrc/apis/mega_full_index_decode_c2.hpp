@@ -74,7 +74,13 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     const std::optional<torch::Tensor>& state_block_table, const std::optional<torch::Tensor>& cu_seqlens, const std::optional<torch::Tensor>& cu_compressed_seqlens, float norm_eps,
     float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
     const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
-    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta) {
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
+    const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
+    uint32_t candidate_block_size) {
+    DJ_HOST_ASSERT(!Prefill || (!kv_hidden && !candidate_blocks && !candidate_block_size));
+    const auto& source = kv_hidden ? *kv_hidden : x;
+    DJ_HOST_ASSERT(source.sizes() == x.sizes() && source.device() == x.device() &&
+                   source.scalar_type() == x.scalar_type() && source.is_contiguous());
     constexpr int t = Prefill ? 4096 : 96;
     constexpr int rows = t / Ratio;
     static_assert(Prefill || Ratio == 1);
@@ -90,13 +96,17 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
         DJ_HOST_ASSERT(cu_seqlens->dim() == 1 && cu_seqlens->numel() >= 2 && cu_seqlens->numel() <= 17);
     const auto check_dst = [&](const torch::Tensor& dst) {
         for (const auto* src : {&x, &qr, &wqb, &ww, &descale_qr, &descale_wqb, &rope_sin, &rope_cos,
-                                &wk, &norm_weight, &positions, &cos_sin_cache, &slots, &wkv, &cmp_norm_weight,
+                                &source, &wk, &norm_weight, &positions, &cos_sin_cache, &slots, &wkv, &cmp_norm_weight,
                                 &cmp_cos_sin_cache, &context_lens, &block_table, &indices})
             DJ_HOST_ASSERT(!dst.is_alias_of(*src));
         for (const auto* src : {&start_pos, &wgate, &state_block_table, &cu_seqlens,
                                 &cu_compressed_seqlens, &schedule_meta})
             DJ_HOST_ASSERT(!*src || !dst.is_alias_of(**src));
     };
+    if (candidate_blocks) {
+        check_dst(*candidate_blocks);
+        DJ_HOST_ASSERT(!candidate_blocks->is_alias_of(cmp_kv_cache) && !candidate_blocks->is_alias_of(index_k_cache));
+    }
     check_dst(cmp_kv_cache);
     check_dst(index_k_cache);
     DJ_HOST_ASSERT(separate_cache_pages(cmp_kv_cache, index_k_cache));
@@ -106,14 +116,14 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     }
     const auto starts = Prefill && Ratio == 1 ? cu_seqlens->narrow(0, 0, cu_seqlens->numel() - 1) : *start_pos;
     const auto cmp = mega_compressor::prepare(
-        Prefill ? x : x.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
+        Prefill ? x : source.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
         slots, cmp_cos_sin_cache, cmp_kv_cache, state_block_table, cu_seqlens, std::nullopt,
         Ratio == 1 ? cu_seqlens : cu_compressed_seqlens, Ratio, norm_eps, false, std::nullopt, std::nullopt,
         false, Ratio == 2, false, false);
     const auto result = paged_topk_impl(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
-        block_table, max_context_len, indices, topk, schedule_meta, false, true, std::nullopt, 0, &cmp, Ratio);
+        block_table, max_context_len, indices, topk, schedule_meta, false, true, candidate_blocks, candidate_block_size, &cmp, Ratio);
     return {result.first, cmp.output};
 }
 
@@ -138,6 +148,7 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
           py::arg("schedule_meta") = py::none());
+    m.attr("mega_full_index_decode_c1_candidates") = true;
     const auto bind = [&](const char* name, auto fn) {
         m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV.",
               py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
@@ -149,7 +160,8 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
           py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
-          py::arg("schedule_meta") = py::none());
+          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0);
     };
     bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
     bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);
