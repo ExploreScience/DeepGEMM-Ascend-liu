@@ -15,6 +15,7 @@ struct DecodeC2Args {
     float scale, eps_hi, eps_lo;
     uintptr_t candidates;
     uint32_t block_topk;
+    uint32_t query_rows;  // YOCO uses kv.out_rows for K, query_rows for Q/W and selection.
 };
 static_assert(sizeof(DecodeC2Args) <= 512);
 

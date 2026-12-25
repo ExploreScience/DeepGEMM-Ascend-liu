@@ -73,7 +73,8 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
         if (candidate_blocks) {
             DJ_HOST_ASSERT(fixed_ratio == 1 && max_context_len <= 16640u * candidate_block_size);
         }
-        DJ_HOST_ASSERT((t == 96 && s == 96 && schedule.rows && schedule.rows <= 8) ||
+        DJ_HOST_ASSERT((fixed_ratio == 1 && candidate_blocks && s == 4096 && t < s) ||
+                       (t == 96 && s == 96 && schedule.rows && schedule.rows <= 8) ||
                        (t == 4096 && fixed_ratio && s * fixed_ratio == t));
         launch_decode_c2(*compressor, a, wqb, ww, wk, norm_weight, cos_sin_cache, index_k_cache,
                          context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, block_topk ? 0u : mode,

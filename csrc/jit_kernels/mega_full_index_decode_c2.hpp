@@ -15,16 +15,18 @@ static void launch_decode_c2(
     const torch::Tensor& tokens, Plan schedule, bool nz, bool neox, uint32_t page, uint32_t mode,
     float scale, double eps, uint32_t max_len, uint32_t fixed_ratio, uint32_t tokens_in,
     const std::optional<torch::Tensor>& candidates, uint32_t candidate_block_size, uint32_t block_topk) {
-    const bool prefill = tokens_in == 4096;
+    const bool compact_query = fixed_ratio == 1 && compressor.params.kv.out_rows == 4096 && tokens_in < 4096;
+    const bool prefill = tokens_in == 4096 || compact_query;
     const auto name = !fixed_ratio ? "mega_full_index_decode_c2" :
+                      compact_query ? "mega_full_index_prefill_c1_yoco" :
                       !prefill ? "mega_full_index_decode_c1" :
                       fixed_ratio == 1 ? "mega_full_index_prefill_c1" : "mega_full_index_prefill_c2";
     // When all logical blocks fit, the block output is independent of logits.
     // Keep the online selector for long rows and for any truncated block list.
-    if (prefill && fixed_ratio == 1 && candidate_block_size && max_len <= 4096 &&
+    if (prefill && !compact_query && fixed_ratio == 1 && candidate_block_size && max_len <= 4096 &&
         max_len <= block_topk * candidate_block_size)
         mode = max_len <= 512 ? 4u : 1u;
-    const bool short_c1 = prefill && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
+    const bool short_c1 = prefill && !compact_query && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
                           page == 64 && mode == 1 && trig.size(1) == 64 && max_len <= 1024;
     const auto code = std::format(R"(
 #include <deep_gemm/{}.hpp>
@@ -63,7 +65,7 @@ static void __instantiate() {{
         .w_stride = uint64_t(wk.stride(0)), .trig_stride = uint64_t(trig.stride(0)),
         .k_begin = schedule.k_begin, .table_stride = uint32_t(table.stride(0)), .max_len = max_len,
         .scale = scale, .eps_hi = hi, .eps_lo = static_cast<float>(eps - hi),
-        .candidates = candidates ? addr(*candidates) : 0, .block_topk = block_topk};
+        .candidates = candidates ? addr(*candidates) : 0, .block_topk = block_topk, .query_rows = tokens_in};
     // Mixed SIMT/VF has a 224 KiB ceiling, including compiler-reserved storage.
     launch_replicated(kernel, {.stream = compressor.stream, .num_blocks = 32, .num_ubuf_bytes = 208 * 1024}, args);
 }

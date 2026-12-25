@@ -79,12 +79,19 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     uint32_t candidate_block_size) {
     DJ_HOST_ASSERT(Ratio == 1 || (!kv_hidden && !candidate_blocks && !candidate_block_size));
     const auto& source = kv_hidden ? *kv_hidden : x;
-    DJ_HOST_ASSERT(source.sizes() == x.sizes() && source.device() == x.device() &&
+    DJ_HOST_ASSERT(source.device() == x.device() &&
                    source.scalar_type() == x.scalar_type() && source.is_contiguous());
     constexpr int t = Prefill ? 4096 : 96;
     constexpr int rows = t / Ratio;
     static_assert(Prefill || Ratio == 1);
-    DJ_HOST_ASSERT(x.sizes() == at::IntArrayRef({t, 5120}) && qr.dim() == 2 && qr.size(0) == t &&
+    // YOCO retains the complete KV chunk but only the suffix queries per request.
+    // The input to Q/W is already compact. Never infer the phase from its length.
+    DJ_HOST_ASSERT(source.sizes() == at::IntArrayRef({t, 5120}));
+    DJ_HOST_ASSERT(x.dim() == 2 && x.size(1) == 5120);
+    const auto queries = x.size(0);
+    DJ_HOST_ASSERT(queries == t || (Prefill && Ratio == 1 && kv_hidden && candidate_blocks &&
+                                   queries > 0 && queries < t));
+    DJ_HOST_ASSERT(qr.dim() == 2 && qr.size(0) == queries &&
                    positions.numel() == rows && topk == 512 && cmp_cos_sin_cache.dim() == 2 &&
                    cmp_cos_sin_cache.size(1) == 64);
     DJ_HOST_ASSERT(cmp_kv_cache.dim() == 4 && cmp_kv_cache.size(3) == 288 && index_k_cache.dim() == 4 &&
@@ -150,6 +157,7 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("schedule_meta") = py::none());
     m.attr("mega_full_index_decode_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_candidates") = true;
+    m.attr("mega_full_index_prefill_c1_yoco") = true;
     const auto bind = [&](const char* name, auto fn) {
         m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV.",
               py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),

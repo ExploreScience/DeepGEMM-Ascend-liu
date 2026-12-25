@@ -125,7 +125,8 @@ template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads, bo
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
-                                             uint32_t tokens, uint32_t& sequence, NDInputs nd) {
+                                             uint32_t tokens, uint32_t& sequence, NDInputs nd,
+                                             uint32_t row_base = 0) {
     constexpr uint32_t kM = 128, kK = 1280;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     // Publish each of the short core's two heads to the AIVs as soon as it is complete.
@@ -143,9 +144,9 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
     static_assert(2 * kScoreSlotBytes <= kSinOffset);
     static_assert(kStoreHeads % kHeadsPerProjection == 0 && kGroupHeads % kStoreHeads == 0 &&
                   32 % kGroupHeads == 0);
-    const uint32_t tiles = ceil_div(tokens, kM);
+    const uint32_t tiles = ceil_div(tokens - row_base, kM);
     for (uint32_t task = block_idx; task < tiles * kGroups; task += get_block_num()) {
-        const uint32_t row = task % tiles * kM, head = task / tiles * kGroupHeads;
+        const uint32_t row = row_base + task % tiles * kM, head = task / tiles * kGroupHeads;
         const uint32_t rows = min(kM, tokens - row);
         const uint32_t issued_m = rows <= 32 ? aligned(rows, FRAC_MN) : aligned(rows, 32u);
         if DG_IS_AIC {
@@ -296,7 +297,8 @@ struct StoreFloatWeights {
 };
 
 template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
-          uint32_t kStoreHeads = 16, bool kND = false, bool kVectorFence = false>
+          uint32_t kStoreHeads = 16, bool kND = false, bool kVectorFence = false,
+          bool kCompactTail = false>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
@@ -363,6 +365,23 @@ __aicore__ inline void run(
         project_q_head_groups<kND, 32, kStoreHeads, kVectorFence>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
                                                     descale_q, tokens, sequence, nd);
 #endif
+    } else if (kCompactTail && get_block_num() == 32 &&
+               ((tokens > 512 && tokens <= 640) || (tokens > 1024 && tokens <= 1152) ||
+                (tokens > 2048 && tokens <= 2176))) {
+        // One full wave of 128-row tiles. Split the partial tile over 16
+        // cores instead of assigning another full head group to two cores.
+        const uint32_t full = tokens > 2048 ? 2048 : tokens > 1024 ? 1024 : 512;
+        if (full == 2048)
+            project_q_head_groups<kND, 16, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                               q, descale_q, full, sequence, nd);
+        else if (full == 1024)
+            project_q_head_groups<kND, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                           q, descale_q, full, sequence, nd);
+        else
+            project_q_head_groups<kND, 4>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                           q, descale_q, full, sequence, nd);
+        project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                       q, descale_q, tokens, sequence, nd, full);
     } else if (tokens >= 256) {
         project_q_head_groups<kND, 16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
                                                     descale_q, tokens, sequence, nd);
@@ -374,7 +393,9 @@ __aicore__ inline void run(
     const uint32_t w_rows = tokens <= 128 ? 16u : wide_w ? kQRows : kBlockM;
     const uint32_t w_begin = concurrent ? 16u : 0u;
     if (!kWFirst && block_idx >= w_begin) {
-        const uint32_t first = (block_idx - w_begin) * w_rows;
+        // Put the extra W tiles on the cores without a Q tail.
+        const uint32_t first = (kCompactTail && !concurrent ? get_block_num() - 1 - block_idx
+                                                           : block_idx - w_begin) * w_rows;
         const uint32_t stride = (get_block_num() - w_begin) * w_rows;
         for (uint32_t start = first; start < tokens; start += stride)
             run_tile(std::false_type{}, start, 0, min(w_rows, tokens - start), true);

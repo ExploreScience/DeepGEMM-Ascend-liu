@@ -98,22 +98,46 @@ def test_prefill_c1_yoco_candidates(dg, batch, length, page, block, width, ties)
     check_fixed_index(dg, "prefill_c1", batch, length, page, ties, (block, width))
 
 
+@pytest.mark.parametrize("batch,kept,length,page,ties", [
+    (1, 1, 4096, 128, False),
+    (1, 96, 65542, 128, False),  # Same query count as Decode, full 4096-row KV.
+    (2, 134, 100352, 128, True),
+    (4, 134, 8193, 64, False),
+    (8, 134, 4096, 128, False),  # 1024 + 48 compact queries
+    (16, 134, 3073, 64, False),  # 2048 + 96 compact queries
+    (4, 134, 8192, 64, False),
+    (4, 134, 8193, 64, True),  # First online split, all candidate blocks fit
+    (1, 513, 8704, 64, False),  # One query in the tail wave
+    (1, 640, 16384, 128, True),  # Last complete block list
+    (1, 641, 16385, 64, False),  # Overflow requires block selection
+    (1, 255, 6145, 64, True),  # Page tie order on a partial MQA tile
+    (1, 1025, 8192, 128, True),
+    (1, 2049, 4097, 64, False),
+])
+def test_prefill_c1_compact_queries(dg, batch, kept, length, page, ties):
+    check_fixed_index(dg, "prefill_c1", batch, length, page, ties, (8, 2048), kept)
+
+
 @torch.inference_mode()
-def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None):
+def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None, kept=None):
     prefill = path.startswith("prefill")
     ratio = 2 if path.endswith("c2") else 1
     t = 4096 if prefill else 96
     rows = t // ratio
     group = t // batch
-    _, _, _, _, a, _, _ = inputs(dg, t, rows, length, page, group, 512, ties=ties)
+    query_group = group if kept is None else kept
+    queries = batch * query_group
+    _, _, _, _, a, _, _ = inputs(dg, queries, rows, length, page, query_group, 512, ties=ties)
     del a["latent"]
-    a["x"] = a["x"][:t].contiguous()
+    a["x"] = a["x"][:queries].contiguous()
     gen = torch.Generator().manual_seed(2600 + length)
     history = length - group // ratio
     row = torch.arange(rows, dtype=torch.int32)
     pos = history + row % (group // ratio)
-    slots = a["block_table"].cpu()[row.long() * ratio, pos.long() // page] * page + pos % page
-    lens = (history + (torch.arange(t, dtype=torch.int32) % group + 1) // ratio).view(t, 1).npu()
+    table_rows = (row.long() * ratio // group) * query_group
+    slots = a["block_table"].cpu()[table_rows, pos.long() // page] * page + pos % page
+    qpos = torch.arange(queries, dtype=torch.int32) % query_group + group - query_group
+    lens = (history + (qpos + 1) // ratio).view(queries, 1).npu()
     angle = torch.randn(length + 1, 32, generator=gen)
     trig = torch.cat([angle.cos(), angle.sin()], 1).npu()
     a.update(context_lens=lens, slots=slots.npu(), positions=pos.npu(), cos_sin_cache=trig,
@@ -142,7 +166,7 @@ def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None)
         block, width = candidate
         source = torch.randn(t, 5120, generator=gen).bfloat16().npu()
         c["kv_hidden"] = source
-        blocks = torch.full((t, width), -9, device="npu", dtype=torch.int32)
+        blocks = torch.full((queries, width), -9, device="npu", dtype=torch.int32)
         a.update(candidate_blocks=blocks, candidate_block_size=block)
     ref = dg.mega_compressor(
         source if prefill else source.view(96, 1, 5120), c["wkv"], c.get("wgate"), state,
