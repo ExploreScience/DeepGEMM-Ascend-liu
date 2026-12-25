@@ -298,7 +298,7 @@ struct StoreFloatWeights {
 
 template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
           uint32_t kStoreHeads = 16, bool kND = false, bool kVectorFence = false,
-          bool kCompactTail = false>
+          bool kCompactTail = false, bool kSplit512 = false>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
@@ -355,7 +355,14 @@ __aicore__ inline void run(
     // With one token tile, 16 cores each project a distinct pair of Q heads.
     // Other cores compute disjoint W row ranges during the Q projection.
     const bool concurrent = tokens <= kQRows && get_block_num() >= 24;
-    if (concurrent) {
+    if constexpr (kSplit512) {
+        // The compact C1 launcher guarantees 513..640 queries and 32 cores.
+        static_assert(kCompactTail && !kWFirst);
+        project_q_head_groups<kND, 4>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                       q, descale_q, 512, sequence, nd);
+        project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                       q, descale_q, tokens, sequence, nd, 512);
+    } else if (concurrent) {
         if (block_idx < 16)
             project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q,
                                          tokens, sequence, nd);
@@ -366,19 +373,15 @@ __aicore__ inline void run(
                                                     descale_q, tokens, sequence, nd);
 #endif
     } else if (kCompactTail && get_block_num() == 32 &&
-               ((tokens > 512 && tokens <= 640) || (tokens > 1024 && tokens <= 1152) ||
-                (tokens > 2048 && tokens <= 2176))) {
+               ((tokens > 1024 && tokens <= 1152) || (tokens > 2048 && tokens <= 2176))) {
         // One full wave of 128-row tiles. Split the partial tile over 16
         // cores instead of assigning another full head group to two cores.
-        const uint32_t full = tokens > 2048 ? 2048 : tokens > 1024 ? 1024 : 512;
+        const uint32_t full = tokens > 2048 ? 2048 : 1024;
         if (full == 2048)
             project_q_head_groups<kND, 16, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
                                                q, descale_q, full, sequence, nd);
-        else if (full == 1024)
-            project_q_head_groups<kND, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
-                                           q, descale_q, full, sequence, nd);
         else
-            project_q_head_groups<kND, 4>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+            project_q_head_groups<kND, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
                                            q, descale_q, full, sequence, nd);
         project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
                                        q, descale_q, tokens, sequence, nd, full);

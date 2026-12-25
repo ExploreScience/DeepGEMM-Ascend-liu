@@ -118,8 +118,28 @@ def test_prefill_c1_compact_queries(dg, batch, kept, length, page, ties):
     check_fixed_index(dg, "prefill_c1", batch, length, page, ties, (8, 2048), kept)
 
 
+def test_prefill_c1_compact_jit_switch(dg):
+    # 8193 keys span 1025 blocks. Switch JIT schedules without changing Q,
+    # the page size, or the candidate block size, then revisit the paired path.
+    for length, width, ties in [(8192, 2048, True), (8193, 2048, False),
+                                (8193, 1024, True), (8193, 1032, True)]:
+        check_fixed_index(dg, "prefill_c1", 1, length, 128, ties, (8, width), 536)
+
+
+@pytest.mark.parametrize("kept,length,width,ties", [
+    (513, 8193, 1032, False),  # Uneven batches and a partial 64-lane store
+    (536, 8193, 2048, True),
+    (640, 16384, 4096, False),  # Ten rows per vector core at maximum width
+])
+def test_prefill_c1_compact_candidate_rows(dg, kept, length, width, ties):
+    # Empty rows at the start, inside a batch and across its boundary must
+    # also get token padding without overwriting earlier candidate rows.
+    check_fixed_index(dg, "prefill_c1", 1, length, 64, ties, (8, width), kept,
+                      empty_rows=(0, 3, 7, 8, 9, 10, kept - 2))
+
+
 @torch.inference_mode()
-def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None, kept=None):
+def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None, kept=None, *, empty_rows=()):
     prefill = path.startswith("prefill")
     ratio = 2 if path.endswith("c2") else 1
     t = 4096 if prefill else 96
@@ -137,7 +157,10 @@ def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None,
     table_rows = (row.long() * ratio // group) * query_group
     slots = a["block_table"].cpu()[table_rows, pos.long() // page] * page + pos % page
     qpos = torch.arange(queries, dtype=torch.int32) % query_group + group - query_group
-    lens = (history + (qpos + 1) // ratio).view(queries, 1).npu()
+    lens = (history + (qpos + 1) // ratio).view(queries, 1)
+    if empty_rows:
+        lens[list(empty_rows)] = 0
+    lens = lens.npu()
     angle = torch.randn(length + 1, 32, generator=gen)
     trig = torch.cat([angle.cos(), angle.sin()], 1).npu()
     a.update(context_lens=lens, slots=slots.npu(), positions=pos.npu(), cos_sin_cache=trig,

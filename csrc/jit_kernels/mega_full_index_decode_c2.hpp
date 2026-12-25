@@ -26,8 +26,18 @@ static void launch_decode_c2(
     if (prefill && !compact_query && fixed_ratio == 1 && candidate_block_size && max_len <= 4096 &&
         max_len <= block_topk * candidate_block_size)
         mode = max_len <= 512 ? 4u : 1u;
-    const bool short_c1 = prefill && !compact_query && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
-                          page == 64 && mode == 1 && trig.size(1) == 64 && max_len <= 1024;
+    // Compile paired token selection only when every candidate block fits.
+    // Existing compact and dual-output shapes keep the same JIT key.
+    if (compact_query) {
+        const bool all_blocks = candidate_block_size && max_len <= block_topk * candidate_block_size;
+        mode = all_blocks && max_len > 8192 && max_len <= 16384 ? 2u : 0u;
+    }
+    // Compact C1 reuses the schedule flag for the 512-row Q wave, so other
+    // query counts do not instantiate its extra four-head projection.
+    const bool short_c1 = compact_query
+        ? tokens_in > 512 && tokens_in <= 640
+        : prefill && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
+          page == 64 && mode == 1 && trig.size(1) == 64 && max_len <= 1024;
     const auto code = std::format(R"(
 #include <deep_gemm/{}.hpp>
 static void __instantiate() {{
