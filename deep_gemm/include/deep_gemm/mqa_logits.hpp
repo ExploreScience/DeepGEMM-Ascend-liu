@@ -9,6 +9,11 @@
 namespace deep_gemm {
 using namespace __cce_simd;
 
+// Eight M64 tiles share one KV load across 16 queries. With two 2048-key
+// warmup pages Top512 needs no page permutation through 4096 keys.
+constexpr uint32_t kC2BandKeys = 4096u;
+constexpr uint32_t kC1CompactKeys = 9216u;
+
 // Paged Decode starts at zero. Reuse the reduced keys in one VF for
 // both the block maxima and the online token selector, including the tail.
 template <uint32_t Block, uint32_t Capacity, bool Ordered>
@@ -229,6 +234,7 @@ __aicore__ inline void mqa_logits_core_impl(
     // The fixed Decode C1 dual-output kernel owns whole paged rows.
     // Keep weights resident across KV tiles and put scale packing on
     // the AIV with one query, leaving its sibling free for two queries.
+    constexpr bool kCompactBlocks = kCompact512 && kCandidateBlock != 0;
     constexpr bool kDecodeCandidates = kPagedBlockLimit != 0;
     constexpr bool kGroupWeights = kPairOnline || kCompact512 || kDecodeCandidates;
     constexpr bool kSingleSFOwner = kPairOnline || kDecodeCandidates;
@@ -281,7 +287,7 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr l0b_ptr<qk_dtype_t> l0b(SPLIT_KV, kHeadDim);
     // Two FP4 512 x 128 operands fit in L0B. Let MTE1 fill the next
     // split while Cube still consumes the previous operand.
-    constexpr bool kDoubleBufferKV = kDecodeCandidates || kPrefillC2Bands || kBoundedDense || (kIsPaged && kUseAscendKVLayout) ||
+    constexpr bool kDoubleBufferKV = kDecodeCandidates || kCompactBlocks || kPrefillC2Bands || kBoundedDense || (kIsPaged && kUseAscendKVLayout) ||
                                      (!kIsFP4 && SPLIT_KV == 256);
     constexpr uint32_t kNumL0BStages = kDoubleBufferKV && l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
 
@@ -299,11 +305,14 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(!kPrefillC2Bands || (kCompact512 && kPageSize == 64 && kNumHeads == 32 &&
                                        kNumQTokensPerTile == 2 && kNumQHTilesPerBlock == 8));
     static_assert(!kCompact512 || (kIsPaged && kSelect && kCompact && kRing && !kOnline &&
-                                   !kCandidateBlock && MAD_M == 64 && SPLIT_KV == 512));
+                                   (!kCandidateBlock || kCandidateBlock == 16) && MAD_M == 64 && SPLIT_KV == 512));
     // Only the four-tile Prefill C2 layout needs a full row of candidate
     // IDs. Its two FIX slots and packed DMA sources fit the mixed UB limit.
-    constexpr bool kCompactFilter = kMatchPages && kCompact512 && kNumQHTilesPerBlock == 4;
-    constexpr uint32_t kUBBudgetBytes = kCompactFilter ? 224 * 1024 : (kGroupWeights ? 208 : 248) * 1024;
+    constexpr bool kCompactFilter = kMatchPages && kCompact512 && (kNumQHTilesPerBlock == 4 || kCompactBlocks);
+    // Eight local rows grow by 1024 halfwords each. Use the same 224 KiB
+    // limit as filtered C2, retaining both FIX slots and separate DMA outputs.
+    constexpr bool kWideC2 = kPrefillC2Bands && kMatchPages;
+    constexpr uint32_t kUBBudgetBytes = (kCompactFilter || kWideC2) ? 224 * 1024 : (kGroupWeights ? 208 : 248) * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
     // Fixed Decode has three queries per Cube. Give SF packing to the
     // single-row AIV so its peer can reduce and select two rows uninterrupted.
@@ -341,8 +350,8 @@ __aicore__ inline void mqa_logits_core_impl(
     // Even and odd query tiles belong to separate vector subcores.
     static_assert(!kShortRing || (kSelect && kCompact && kRing && !kOnline && !kIsPaged &&
                                  kNumQTokensPerBlock == 4 && kNumQTokensPerTile == 1));
-    constexpr uint32_t kRowCapacity = kCachedCandidates ? kCandidateKV :
-        kCompact512 && kNumQHTilesPerBlock == 8 ? 3072u :
+    constexpr uint32_t kRowCapacity = kCachedCandidates ? kCandidateKV : kCompactBlocks ? kC1CompactKeys :
+        kCompact512 && kNumQHTilesPerBlock == 8 ? (kWideC2 ? kC2BandKeys : 3072u) :
         (kRing && !kIsPaged && !kShortRing ? 32768u : 8192u);
     constexpr uint32_t kLocalRows = kNumQTokensPerBlock / 2;
     constexpr uint32_t kPositionsOffset = kSelectionOffset + kLocalRows * kRowCapacity * sizeof(uint16_t);
@@ -384,8 +393,8 @@ __aicore__ inline void mqa_logits_core_impl(
     };
     constexpr uint32_t kCachedOrder = kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t);
     static_assert(!kCachedCandidates || kCachedOrder + sizeof(mqa_topk::PageOrder) <= kUBBudgetBytes);
-    static_assert(!kCandidateBlock || kCachedCandidates || (kOnline && SPLIT_KV == mqa_candidates::kTile));
-    static_assert(!kCandidateBlock || kCachedCandidates || kBlockPacked + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes,
+    static_assert(!kCandidateBlock || kCachedCandidates || kCompactBlocks || (kOnline && SPLIT_KV == mqa_candidates::kTile));
+    static_assert(!kCandidateBlock || kCachedCandidates || kCompactBlocks || kBlockPacked + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes,
                   "Candidate TopK exceeds UB");
     static_assert(!kOnline || kOnlineScratchOffset + sizeof(OnlineScratch) <= kUBBudgetBytes, "Online TopK exceeds UB");
     static_assert(!kCompact || kOnline || kPackedOffset + kOutputCount * sizeof(int32_t) <= kUBBudgetBytes, "TopK rows exceed UB");
@@ -1305,6 +1314,24 @@ __aicore__ inline void mqa_logits_core_impl(
                         } else {
                             auto* dst = indices + static_cast<uint64_t>(q_idx) * logits.stride_outer;
                             if constexpr (kCompact512) {
+                                if constexpr (kCompactBlocks) {
+                                    // Select blocks before token filtering reuses the score row.
+                                    // Only overflow rows need a reduction. The final partial
+                                    // block is mandatory, including for a one-token tail.
+                                    constexpr uint32_t scratch = kPackedOffset + kOutputCount * sizeof(int32_t);
+                                    static_assert(kC1CompactKeys % SPLIT_KV == 0 && kC1CompactKeys / 16 <= 1024);
+                                    static_assert(scratch + 4096 <= kUBBudgetBytes);
+                                    auto* keys = reinterpret_cast<__ubuf__ uint16_t*>(scratch);
+                                    auto* ids = reinterpret_cast<__ubuf__ int32_t*>(keys + 1024);
+                                    const auto blocks = ceil_div(count, kCandidateBlock);
+                                    if (blocks > block_topk) {
+                                        for (uint32_t off = 0; off < count; off += SPLIT_KV)
+                                            mqa_candidates::reduce_tile<kCandidateBlock>(row + off, keys + off / kCandidateBlock,
+                                                min(SPLIT_KV, count - off), off + SPLIT_KV >= count);
+                                    }
+                                    mqa_topk::finish_row<true>(keys, positions, ids,
+                                        candidates + static_cast<uint64_t>(q_idx) * block_topk, blocks, block_topk);
+                                }
                                 // Use disjoint DMA sources while packing the next row.
                                 auto* out = packed + ((tile / 2) * kNumQTokensPerTile + r) * 512;
                                 if constexpr (kMatchPages && kRowCapacity > 4096) {
@@ -1595,7 +1622,7 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
 // The generic layout keeps its 32-head MAD for paged and projection paths.
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock,
           bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
-          bool kGlobalIndices = false, uint32_t kPagedBlockLimit = 0>
+          bool kGlobalIndices = false, uint32_t kPagedBlockLimit = 0, bool kCompactBlocks = false>
 __aicore__ inline void run_mqa_candidate_topk(
     uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
@@ -1622,7 +1649,8 @@ __aicore__ inline void run_mqa_candidate_topk(
     constexpr bool cached = kCandidateKV == 16384;
     constexpr bool wide = !kCandidateKV || kCandidateKV > 65536;
     constexpr uint32_t rows = 4u;
-    constexpr uint32_t mad_m = kCandidateKV ? 64u : 32u;
+    static_assert(!kCompactBlocks || (kPageSize == 64 && kCandidateBlock == 16 && !kCandidateKV && !kPagedBlockLimit));
+    constexpr uint32_t mad_m = kCandidateKV || kCompactBlocks ? 64u : 32u;
     const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
         if constexpr (kPageSize == 0)
             return MQALogitsScheduler<rows, 512, kNumCores, true,
@@ -1633,9 +1661,9 @@ __aicore__ inline void run_mqa_candidate_topk(
                 core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length);
     };
     mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
-                         true, true, true, !cached, rows * 32 / mad_m, wide, false, kCandidateBlock,
+                         true, true, true, !cached && !kCompactBlocks, rows * 32 / mad_m, wide, false, kCandidateBlock,
                          kRowMajorQSF, kRowMajorKVSF, kCandidateKV, kGlobalIndices,
-                         false, false, false, false, false, kPagedBlockLimit>(
+                         false, kCompactBlocks, false, false, kCompactBlocks, kPagedBlockLimit>(
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(q)},
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
         gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},

@@ -173,9 +173,10 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                 decode_ptr<int16_t>(a.cache + Page * 64), {32, a.w}, {512, a.tokens}, make_scheduler, 512);
         };
         if constexpr (fixed512) {
-            // Halve KV traffic for short contexts. The wider block has
-            // eight local rows, so its UB layout bounds each to 3072 keys.
-            if (a.max_len <= 3072) {
+            // Match the eight-tile UB layout. Only Page64 C2 bands reserve
+            // the extended rows. Longer contexts still use filtered TopK.
+            constexpr bool wideC2 = Page == 64 && !FullRate && MatchPages;
+            if (a.max_len <= (wideC2 ? kC2BandKeys : 3072u)) {
                 select(std::integral_constant<uint32_t, 8>{}, std::false_type{});
                 return;
             }
@@ -328,6 +329,18 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     } else if constexpr (CandidateBlock) {
         static_assert((T == 96 || T == 4096) && Mode == 0);
         // Keep logical token IDs and per-request block IDs in separate GM outputs.
+        if constexpr (T == 4096 && Page == 64 && CandidateBlock == 16) {
+            // Keep the complete score row on chip for the first overflow
+            // beyond 512 blocks. Dispatch only for the validated output width.
+            if (a.block_topk == 512 && a.max_len <= kC1CompactKeys) {
+                run_mqa_candidate_topk<32, Page, CandidateBlock, true, false, 0, false, 0, true>(
+                    T, a.max_len, a.block_topk, 32, a.table_stride, a.page_stride,
+                    decode_ptr<uint8_t>(a.q), decode_ptr<uint8_t>(a.cache), decode_ptr<int16_t>(a.q_sf), nullptr,
+                    decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),
+                    decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates));
+                return;
+            }
+        }
         run_mqa_candidate_topk<32, Page, CandidateBlock, true, false, 0, false, 16640>(
             T, a.max_len, a.block_topk, 32, a.table_stride, a.page_stride,
             decode_ptr<uint8_t>(a.q), decode_ptr<uint8_t>(a.cache), decode_ptr<int16_t>(a.q_sf), nullptr,
