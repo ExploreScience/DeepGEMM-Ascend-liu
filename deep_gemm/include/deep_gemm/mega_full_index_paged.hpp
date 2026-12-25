@@ -172,7 +172,9 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
             mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, Page, false, decltype(make_scheduler),
                                  true, true, true, online, tiles, decltype(wide)::value, false, 0, true, false,
                                  0, false, online, fixed512, bypass,
-                                 fixed512 && !FullRate && Page == 64 && tiles == 8, MatchPages>(
+                                 fixed512 && !FullRate && Page == 64 && tiles == 8, MatchPages, 0,
+                                 T == 4096 && Compact64 && !FullRate && online && MatchPages &&
+                                     Page == 64 && !decltype(wide)::value>(
                 {64, a.q}, {64, a.cache}, decode_ptr<int16_t>(a.q_sf),
                 decode_ptr<int16_t>(a.cache + Page * 64), {32, a.w}, {512, a.tokens}, make_scheduler, 512);
         };
@@ -253,8 +255,14 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
         };
         if constexpr (kEarlyQ) {
             project_qw();
-            // K consumes the completed compressor output and reuses Q scratch.
-            asc_sync_pipe(PIPE_ALL);
+            // Q/W drains L1 and L0A/B events and queues the W release
+            // waits on FIX. K may fetch its inputs while W is stored.
+            // AIV still drains the W buffers before K reuses its scratch.
+            if constexpr (kOnlineQ) {
+                if DG_IS_AIV { asc_sync_pipe(PIPE_ALL); }
+            } else {
+                asc_sync_pipe(PIPE_ALL);
+            }
             project_k();
         } else {
             project_k();
@@ -298,6 +306,16 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
                 AscendC::PipeBarrier<PIPE_ALL>();
             else
                 decode_rows_ready<10>();
+        } else {
+            decode_rows_ready<10>();
+        }
+    } else if constexpr (kEarlyQ && kOnlineQ) {
+        // Index K has drained its L0/L1 events. Both AIV signals follow
+        // the all-core cache fence, and cover the final K FIX as well.
+        // Gate GM reads only; let MQA scheduling run ahead of the fence.
+        if DG_IS_AIC {
+            wait_intra_block(PIPE_MTE2, 0, 10);
+            wait_intra_block(PIPE_MTE2, 1, 10);
         } else {
             decode_rows_ready<10>();
         }

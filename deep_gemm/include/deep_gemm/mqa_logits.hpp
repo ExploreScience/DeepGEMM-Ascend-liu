@@ -218,7 +218,8 @@ template <
     bool kShortRing = false, uint32_t kCandidateBlock = 0,
     bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
     bool kGlobalIndices = false, bool kPairOnline = false, bool kCompact512 = false, bool kBypassShortRows = false,
-    bool kPrefillC2Bands = false, bool kMatchPages = false, uint32_t kPagedBlockLimit = 0
+    bool kPrefillC2Bands = false, bool kMatchPages = false, uint32_t kPagedBlockLimit = 0,
+    bool kTriple = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -314,7 +315,12 @@ __aicore__ inline void mqa_logits_core_impl(
     // Eight local rows grow by 1024 halfwords each. Use the same 224 KiB
     // limit as filtered C2, retaining both FIX slots and separate DMA outputs.
     constexpr bool kWideC2 = kPrefillC2Bands && kMatchPages;
-    constexpr uint32_t kUBBudgetBytes = (kCompactFilter || kWideC2) ? 224 * 1024 : (kGroupWeights ? 208 : 248) * 1024;
+    // Prefill C2 Page64: leave a third M64 x N512 score slot in UB so FIX
+    // can keep publishing while a previous row is compacted by online TopK.
+    // Narrow indices and four query tiles leave enough room for all three.
+    static_assert(!kTriple || (kPrefix64 && kNumQHTilesPerBlock == 4));
+    constexpr uint32_t kUBBudgetBytes = (kCompactFilter || kWideC2) ? 224 * 1024 :
+                                         (kGroupWeights && !kTriple ? 208 : 248) * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
     // Fixed Decode has three queries per Cube. Give SF packing to the
     // single-row AIV so its peer can reduce and select two rows uninterrupted.
@@ -329,10 +335,10 @@ __aicore__ inline void mqa_logits_core_impl(
     // Reserve one score and two logits buffers per stage.
     constexpr uint32_t kScoreStageBytes = (MAD_M_PADDED + 2 * kNumQTokensPerTile) * SPLIT_KV * sizeof(bfloat16_t);
     constexpr uint32_t kScoreCapacity = (kUBBudgetBytes - kSharedUBBytes) / kScoreStageBytes;
-    // Compact selection consumes each descriptor immediately. Two independent physical
+    // Compact selection consumes each descriptor immediately. Independent physical
     // score slots let FIX publish the next tile while V is reading the previous slot.
     constexpr uint32_t kNumScoreStages = kSelect ? 1u : (kScoreCapacity < 3 ? kScoreCapacity : 3);
-    constexpr uint32_t kAccumSlots = kRing ? 2u : kNumScoreStages;
+    constexpr uint32_t kAccumSlots = kRing ? (kTriple ? 3u : 2u) : kNumScoreStages;
     static_assert(kSelect || kNumScoreStages >= 2);
     static_assert(!kSelect || kCompact || kNumQTokensPerTile == 1);
     constexpr ub_ptr<bfloat16_t> ub_accum(MAD_M_PADDED, SPLIT_KV, 0);
@@ -527,7 +533,20 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
                 const uint32_t kv_idx = scheduler.get_kv_token_offset(kv_token_base, kv_split_idx);
                 const uint32_t actual_kv = scheduler.get_num_kv_block_tokens(kv_token_base, kv_split_idx);
-                const uint32_t issued_n = aligned(actual_kv, kNumVecElems);
+                // The reduction reads full 128-lane vectors. Only transfer
+                // complete 16-column fragments between L1, Cube and FIX.
+                // In a reversed pair the full page occupies the high half.
+                const uint32_t score_pitch = aligned(actual_kv, kNumVecElems);
+                uint32_t issued_n = score_pitch;
+                if constexpr (kTriple) {
+                    if (actual_kv < score_pitch) {
+                        const uint32_t last = (actual_kv - 1) / kPageSize;
+                        if (!(last & 1u) ||
+                            scheduler.get_physical_page(kv_token_base, kv_split_idx, last - 1) <=
+                            scheduler.get_physical_page(kv_token_base, kv_split_idx, last))
+                            issued_n = aligned(actual_kv, 16u);
+                    }
+                }
                 asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(kKVEventBase + kv_stage_idx));
                 if constexpr (kIsPaged and kUseAscendKVLayout) {
                     if (actual_kv < issued_n)
@@ -613,31 +632,47 @@ __aicore__ inline void mqa_logits_core_impl(
                 asc_sync_notify(PIPE_MTE1, PIPE_M, event_t(kv_stage_idx % kNumL0BStages));
                 asc_sync_wait(PIPE_MTE1, PIPE_M, event_t(kv_stage_idx % kNumL0BStages));
 
-                for (uint32_t qh_tile_idx = 0; qh_tile_idx < num_qh_tiles_in_block; ++ qh_tile_idx) {
+                const auto publish_tile = [&](uint32_t qh_tile_idx, uint32_t lane) __aicore__ {
                     const uint32_t qh_base = qh_tile_idx * MAD_M;
                     const uint32_t q_tile_base = qh_base / kNumHeads;
                     if (!is_tile_active(q_tile_base, kv_idx, kv_idx + actual_kv))
-                        continue;
+                        return;
 
                     const uint32_t num_m_rows = min(MAD_M, num_qh_rows_in_block - qh_base);
                     const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
-                    const uint32_t accum_owner = kSelect ? (qh_tile_idx & 1u) : ((num_active_tiles + kNumScoreStages - 1u) / kNumScoreStages) & 1u;
-                    const uint32_t accum_stage_idx = kRing ? (published[accum_owner] & 1u)
+                    const uint32_t accum_owner = kSelect ? lane : ((num_active_tiles + kNumScoreStages - 1u) / kNumScoreStages) & 1u;
+                    const uint32_t accum_stage_idx = kRing ? (kTriple ? published[accum_owner] : (published[accum_owner] & 1u))
                         : (num_active_tiles ? (num_active_tiles - 1u) % kNumScoreStages : 0);
                     const uint32_t score_flag = kRing ? 2u * accum_stage_idx : 0u;
                     mad(l0c_tile, l0a[(l0a_tile_base + qh_tile_idx) % kNumQHTilesPerBlock],
                         l0b_tile, num_m_rows, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
                     if (kRing || !accum_stage_idx)
                         wait_intra_block(PIPE_FIX, accum_owner, score_flag);
-                    const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, issued_n);
+                    const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, score_pitch);
                     copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
                                    accum_owner, infer_quant_mode<bfloat16_t, float>(), true, false,
                                    asc_unit_flag_mode::ENABLE_UPDATE);
                     set_intra_block(PIPE_FIX, accum_owner, score_flag);
-                    if constexpr (kRing)
+                    if constexpr (kTriple) {
+                        auto& next = published[accum_owner];
+                        next = next == 2 ? 0 : next + 1;
+                    } else if constexpr (kRing) {
                         ++published[accum_owner];
+                    }
                     ++ num_active_tiles;
                     cd_stage_idx = (cd_stage_idx + 1) % kNumCDStages;
+                };
+                if constexpr (kTriple) {
+                    // One complete BF16 tile per lane. Never hold one AIV's
+                    // credit while waiting for the other half of a split.
+                    for (uint32_t tile = 0; tile < num_qh_tiles_in_block; tile += 2) {
+                        publish_tile(tile, 0);
+                        if (tile + 1 < num_qh_tiles_in_block)
+                            publish_tile(tile + 1, 1);
+                    }
+                } else {
+                    for (uint32_t tile = 0; tile < num_qh_tiles_in_block; ++tile)
+                        publish_tile(tile, tile & 1u);
                 }
                 asc_sync_notify(PIPE_M, PIPE_MTE1, event_t(kv_stage_idx % kNumL0BStages));
                 asc_sync_notify(PIPE_MTE1, PIPE_MTE2, event_t(kKVEventBase + kv_stage_idx));
@@ -662,6 +697,8 @@ __aicore__ inline void mqa_logits_core_impl(
             wait_intra_block(PIPE_FIX, owner, 0);
             if constexpr (kRing)
                 wait_intra_block(PIPE_FIX, owner, 2);
+            if constexpr (kTriple)
+                wait_intra_block(PIPE_FIX, owner, 4);
         }
         for (uint32_t owner = 0; owner < 2; ++ owner)
             set_intra_block(PIPE_FIX, owner, 1);
@@ -804,6 +841,8 @@ __aicore__ inline void mqa_logits_core_impl(
         if constexpr (kRing) {
             set_intra_block(PIPE_V, sub_id, 0);
             set_intra_block(PIPE_V, sub_id, 2);
+            if constexpr (kTriple)
+                set_intra_block(PIPE_V, sub_id, 4);
         } else {
             set_intra_block(PIPE_MTE3, sub_id, 0);
         }
@@ -860,13 +899,13 @@ __aicore__ inline void mqa_logits_core_impl(
                 asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
             }
             if constexpr (kRing)
-                wait_intra_block(PIPE_V, sub_id, 2u * (consumed & 1u));
+                wait_intra_block(PIPE_V, sub_id, 2u * (kTriple ? consumed : (consumed & 1u)));
             else
                 asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
 
             for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx) {
                 const auto desc = tile_desc[stage_idx];
-                const uint32_t slot = kRing ? (consumed & 1u) : stage_idx;
+                const uint32_t slot = kRing ? (kTriple ? consumed : (consumed & 1u)) : stage_idx;
                 uint32_t reversed_pairs = 0;
                 if constexpr (kIsPaged)
                     reversed_pairs = score_reversed_pairs[stage_idx];
@@ -1027,8 +1066,11 @@ __aicore__ inline void mqa_logits_core_impl(
                 // No GM logits drain on this route. The last reader of the score slot is V.
                 if constexpr (!((kBoundedDense || kDecodeCandidates) && kOnline)) {
                     if constexpr (!kPairOnline)
-                        set_intra_block(PIPE_V, sub_id, 2u * (consumed & 1u));
-                    ++consumed;
+                        set_intra_block(PIPE_V, sub_id, 2u * (kTriple ? consumed : (consumed & 1u)));
+                    if constexpr (kTriple)
+                        consumed = consumed == 2 ? 0 : consumed + 1;
+                    else
+                        ++consumed;
                 }
             } else {
                 asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
@@ -1128,9 +1170,9 @@ __aicore__ inline void mqa_logits_core_impl(
                 // Load weights once per block, outside the score/selection pipeline.
                 if (sub_id < num_tiles) {
                     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
-                    if (kPrefillC2Bands && num_q_tokens == kNumQTokensPerBlock && weights.stride_outer == kNumHeads) {
+                    if ((kPrefillC2Bands || kTriple) && num_q_tokens == kNumQTokensPerBlock && weights.stride_outer == kNumHeads) {
                         // Each subcore owns alternating pairs. A single strided transfer
-                        // gathers its four pairs in the same order as the score rows.
+                        // gathers its pairs in the same order as the score rows.
                         constexpr uint32_t bytes = kNumQTokensPerTile * kNumHeads * sizeof(bfloat16_t);
                         asc_copy_gm2ub_align(ub_weights.ptr(), weights.index(q_base + sub_id * kNumQTokensPerTile, 0).ptr(),
                                              kNumQHTilesPerBlock / 2, bytes, 0, 0, false,
@@ -1177,9 +1219,11 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
 
                 // Consume full and final partial batches here.
-                for (uint32_t tile_idx = 0; tile_idx < (drain ? 1u : num_tiles); ++ tile_idx) {
+                // Each paired lane consumes only its own descriptors.
+                for (uint32_t tile_idx = kTriple && !drain ? sub_id : 0; tile_idx < (drain ? 1u : num_tiles);
+                     tile_idx += kTriple ? 2u : 1u) {
                     if (!drain) {
-                        if constexpr (kCompact512 || kDecodeCandidates || kPrefix64)
+                        if constexpr (kCompact512 || kDecodeCandidates || (kPrefix64 && !kTriple))
                             if ((tile_idx & 1u) != sub_id)
                                 continue;
                         bool active = false;
