@@ -14,7 +14,8 @@ static void launch_decode_c2(
     const torch::Tensor& lengths, const torch::Tensor& table, const torch::Tensor& requests,
     const torch::Tensor& tokens, Plan schedule, bool nz, bool neox, uint32_t page, uint32_t mode,
     float scale, double eps, uint32_t max_len, uint32_t fixed_ratio, uint32_t tokens_in,
-    const std::optional<torch::Tensor>& candidates, uint32_t candidate_block_size, uint32_t block_topk) {
+    const std::optional<torch::Tensor>& candidates, uint32_t candidate_block_size, uint32_t block_topk,
+    bool prefer_lower_index) {
     const bool compact_query = fixed_ratio == 1 && compressor.params.kv.out_rows == 4096 && tokens_in < 4096;
     const bool prefill = tokens_in == 4096 || compact_query;
     const auto name = !fixed_ratio ? "mega_full_index_decode_c2" :
@@ -46,7 +47,7 @@ static void __instantiate() {{
 }}
 )", name, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
     candidate_block_size ? std::format(", {}{}", prefill ? (short_c1 ? "true, " : "false, ") : "", candidate_block_size)
-                         : (short_c1 ? ", true" : ""));
+                         : ((short_c1 || prefer_lower_index) ? ", true" : ""));
     // Match the compressor's reduction and VF compilation policy.
     deep_jit::Ascend::CompilerOptions flags{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

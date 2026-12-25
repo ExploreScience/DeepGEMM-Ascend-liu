@@ -177,7 +177,7 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
                                __ubuf__ mqa_topk::PageOrder* order = nullptr) {
     if (!count)
         return;
-    if constexpr (MatchPages && InputKeys && !Wide) {
+    if constexpr ((MatchPages || ShortOrder) && InputKeys && !Wide) {
         // The initial bank has no threshold yet. Full tiles can be stored
         // directly without a squeeze, scalar count readback, or gather.
         if (count == k && relative_base % k == 0 && relative_base + k <= RowT::capacity) {
@@ -274,10 +274,12 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
         // The shuffled tail starts at a 128-key boundary. Its priority is
         // one (the second warmup page), even if it splits a physical page.
         vector_uint16_t page, tail, last, cutoff;
-        asc_loadalign_brc(page, order->priority + (relative_base >> 11));
-        asc_loadalign_brc(tail, reinterpret_cast<__ubuf__ uint16_t*>(&order->tail));
-        asc_loadalign_brc(cutoff, &order->cutoff);
-        asc_duplicate_scalar(last, uint16_t(1), all);
+        if constexpr (MatchPages) {
+            asc_loadalign_brc(page, order->priority + (relative_base >> 11));
+            asc_loadalign_brc(tail, reinterpret_cast<__ubuf__ uint16_t*>(&order->tail));
+            asc_loadalign_brc(cutoff, &order->cutoff);
+            asc_duplicate_scalar(last, uint16_t(1), all);
+        }
         uint32_t left = count;
         asc_squeeze_and_storeunalign_init();
         #pragma unroll
@@ -286,12 +288,18 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
             vector_bool in_tail, earlier, better, equal;
             const auto active = asc_update_mask_b16(left);
             asc_loadalign(key, raw + j * kLanes);
-            asc_le_scalar(in_tail, tail, uint16_t(relative_base + j * kLanes), active);
-            asc_select(rank, last, page, in_tail);
-            asc_lt(earlier, rank, cutoff, active);
-            asc_lt(better, key, threshold, active);
-            asc_eq(equal, key, threshold, earlier);
-            asc_or(live[j], better, equal, active);
+            if constexpr (MatchPages) {
+                asc_le_scalar(in_tail, tail, uint16_t(relative_base + j * kLanes), active);
+                asc_select(rank, last, page, in_tail);
+                asc_lt(earlier, rank, cutoff, active);
+                asc_lt(better, key, threshold, active);
+                asc_eq(equal, key, threshold, earlier);
+                asc_or(live[j], better, equal, active);
+            } else {
+                // Keys arrive in logical order. Equal scores cannot displace
+                // an earlier winner once the first cutoff is known.
+                asc_lt(live[j], key, threshold, active);
+            }
             asc_squeeze_and_storeunalign(kd, packed, ks, key, live[j]);
         }
         asc_squeeze_and_storeunalign_finalize(kd, ks);
@@ -424,7 +432,7 @@ __simd_vf__ inline void consume(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* t
 // A paged tile starts at logical key base for both queries. Each has its
 // own causal length and threshold. Reuse scratch only after the first row
 // has consumed it. A zero count skips the inactive row of an odd tail.
-template <bool Wide, uint32_t ScratchOffset, uint32_t OrderOffset = 0>
+template <bool Wide, uint32_t ScratchOffset, uint32_t OrderOffset = 0, bool MatchPages = true>
 __simd_vf__ inline void consume_pair(__ubuf__ std::conditional_t<OrderOffset != 0, PrefixRow, RowFor<Wide>>* rows, __ubuf__ bfloat16_t* lines,
                                     uint32_t counts, uint32_t base) {
     auto* tmp = reinterpret_cast<__ubuf__ ScratchFor<Wide>*>(ScratchOffset);
@@ -434,7 +442,10 @@ __simd_vf__ inline void consume_pair(__ubuf__ std::conditional_t<OrderOffset != 
         const uint32_t count = field & 0x3ffu;
         if (!count)
             continue;
-        if constexpr (OrderOffset != 0) {
+        if constexpr (OrderOffset != 0 && !MatchPages) {
+            // Same prefix bank and deferred count, with no page rank lookup.
+            consume_row<Wide, false, true, true>(rows + i, tmp, lines + i * 512, 0, count, base);
+        } else if constexpr (OrderOffset != 0) {
             // Row pairs can straddle the 4096-key boundary. Each row has
             // its own permutation, candidate bank and cutoff.
             auto* orders = reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(OrderOffset);

@@ -219,7 +219,7 @@ template <
     bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
     bool kGlobalIndices = false, bool kPairOnline = false, bool kCompact512 = false, bool kBypassShortRows = false,
     bool kPrefillC2Bands = false, bool kMatchPages = false, uint32_t kPagedBlockLimit = 0,
-    bool kTriple = false
+    bool kTriple = false, bool kC2Layout = kMatchPages
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -239,7 +239,9 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr bool kDecodeCandidates = kPagedBlockLimit != 0;
     constexpr bool kGroupWeights = kPairOnline || kCompact512 || kDecodeCandidates;
     // Paired Prefill C2 selection uses 16-bit relative offsets through 64K.
-    constexpr bool kPrefix64 = kPageSize == 64 && kMatchPages && kPairOnline && !kWideIndices;
+    // C2 keeps the same KV buffers, paired key reduction and FIX pipeline for
+    // both tie orders. Only DeepSelect needs the per-row page permutation.
+    constexpr bool kPrefix64 = kPageSize == 64 && kC2Layout && kPairOnline && !kWideIndices;
     constexpr bool kSingleSFOwner = kPairOnline || kDecodeCandidates;
     static_assert(!kDecodeCandidates || (kIsPaged && kCandidateBlock && kOnline && kWideIndices &&
                                           SPLIT_KV == 512 && MAD_M == 32 && kQHTilesOverride == 4));
@@ -314,7 +316,7 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr bool kCompactFilter = kMatchPages && kCompact512 && (kNumQHTilesPerBlock == 4 || kCompactBlocks);
     // Eight local rows grow by 1024 halfwords each. Use the same 224 KiB
     // limit as filtered C2, retaining both FIX slots and separate DMA outputs.
-    constexpr bool kWideC2 = kPrefillC2Bands && kMatchPages;
+    constexpr bool kWideC2 = kPrefillC2Bands && kC2Layout;
     // Prefill C2 Page64: leave a third M64 x N512 score slot in UB so FIX
     // can keep publishing while a previous row is compacted by online TopK.
     // Narrow indices and four query tiles leave enough room for all three.
@@ -371,7 +373,7 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kPackedOffset = kPositionsOffset + kPositionCount * sizeof(uint16_t);
     static_assert(!kSelect || kCompact || kSelectionOffset + MQATopKState::kBytes <= kUBBudgetBytes, "TopK UB overflow");
     constexpr bool kPageOnline = kMatchPages && kPairOnline;
-    constexpr bool kPagePair = kPageOnline && !kWideIndices;
+    constexpr bool kPagePair = kC2Layout && kPairOnline && !kWideIndices;
     using OnlineRow = std::conditional_t<kDecodeCandidates, mqa_online::DecodeRow,
         std::conditional_t<kPagePair, mqa_online::PrefixRow, mqa_online::RowFor<kWideIndices, kGlobalIndices>>>;
     using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
@@ -390,7 +392,7 @@ __aicore__ inline void mqa_logits_core_impl(
         (sizeof(OnlineScratch) > kPositionBytes ? sizeof(OnlineScratch) : kPositionBytes), 256u);
     constexpr uint32_t kBlockPacked = kCandidateOffset + kLocalRows * sizeof(CandidateRow);
     static_assert(!kMatchPages || kCompact512 || kPairOnline);
-    constexpr bool kOrderedOnline = kCandidateBlock || kGlobalIndices || kPageOnline;
+    constexpr bool kOrderedOnline = kCandidateBlock || kGlobalIndices || kPageOnline || kPagePair;
     static_assert(!kOrderedOnline || kCandidateBlock ||
                   kCandidateOffset + kLocalRows * sizeof(mqa_topk::PageOrder) <= kUBBudgetBytes);
     const auto token_order = [&](uint32_t local) __aicore__ {
@@ -974,7 +976,7 @@ __aicore__ inline void mqa_logits_core_impl(
                             if (end <= desc.kv_idx)
                                 continue;
                             uint32_t field = end - desc.kv_idx;
-                            if constexpr (kPagePair) {
+                            if constexpr (kPagePair && kMatchPages) {
                                 static_assert(kLocalRows <= 32 && SPLIT_KV == 512);
                                 if (total > 4096) {
                                     const uint32_t local = local_tile * 2 + r;
@@ -986,7 +988,8 @@ __aicore__ inline void mqa_logits_core_impl(
                             counts |= field << (16 * r);
                         }
                         if (counts)
-                            mqa_online::consume_pair<kWideIndices, kOnlineScratchOffset, kPagePair ? kCandidateOffset : 0>(
+                            mqa_online::consume_pair<kWideIndices, kOnlineScratchOffset,
+                                                     kPagePair ? kCandidateOffset : 0, kMatchPages>(
                                 rows + local_tile * 2, lines, counts, desc.kv_idx);
                         continue;
                     }
@@ -1301,7 +1304,7 @@ __aicore__ inline void mqa_logits_core_impl(
                             // Reuse this row's dead key storage for DMA. The next
                             // row has independent keys and can start immediately.
                             static_assert(sizeof(token_row->keys) >= 512 * sizeof(int32_t));
-                            if constexpr (kPagePair) {
+                            if constexpr (kPagePair && kMatchPages) {
                                 if (scheduler.get_kv_token_end(q_idx) > 4096)
                                     mqa_online::pack<false, true, false, true>(token_row, tmp, token_order((tile / 2) * 2 + r));
                                 else

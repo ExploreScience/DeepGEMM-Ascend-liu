@@ -98,7 +98,7 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
 // SIMT compression lowers the mixed kernel UB ceiling to 224 KiB. Online
 // selection and fixed-512 compact selection both fit a 64-row MAD.
 template <uint32_t Page, uint32_t Mode, uint32_t T = 96, bool Compact64 = false,
-          bool FullRate = false, bool MatchPages = false>
+          bool FullRate = false, bool PrefillC2 = false, bool PreferLowerIndex = false>
 __aicore__ inline void decode_select(const DecodeC2Args& a) {
     auto* lengths = decode_ptr<uint32_t>(a.lengths);
     auto* table = decode_ptr<uint32_t>(a.table);
@@ -155,7 +155,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
             constexpr uint32_t tiles = decltype(count)::value;
             constexpr uint32_t capacity = tiles * mad_m / 32;
             const auto make_scheduler = [&](uint32_t core) __aicore__ {
-                if constexpr (online && MatchPages && Page == 64 && !decltype(wide)::value) {
+                if constexpr (online && PrefillC2 && Page == 64 && !decltype(wide)::value) {
                     // Every core visits all four quarters of a causal prefix.
                     // Online selection must also emit rows shorter than TopK.
                     return CompactPrefillScheduler<Page, capacity, false, true>(core, a);
@@ -172,22 +172,22 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
             mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, Page, false, decltype(make_scheduler),
                                  true, true, true, online, tiles, decltype(wide)::value, false, 0, true, false,
                                  0, false, online, fixed512, bypass,
-                                 fixed512 && !FullRate && Page == 64 && tiles == 8, MatchPages, 0,
-                                 T == 4096 && Compact64 && !FullRate && online && MatchPages &&
-                                     Page == 64 && !decltype(wide)::value>(
+                                 fixed512 && !FullRate && Page == 64 && tiles == 8, PrefillC2 && !PreferLowerIndex, 0,
+                                 T == 4096 && Compact64 && !FullRate && online && PrefillC2 &&
+                                     Page == 64 && !decltype(wide)::value, PrefillC2>(
                 {64, a.q}, {64, a.cache}, decode_ptr<int16_t>(a.q_sf),
                 decode_ptr<int16_t>(a.cache + Page * 64), {32, a.w}, {512, a.tokens}, make_scheduler, 512);
         };
         if constexpr (fixed512) {
             // Match the eight-tile UB layout. Only Page64 C2 bands reserve
             // the extended rows. Longer contexts still use filtered TopK.
-            constexpr bool wideC2 = Page == 64 && !FullRate && MatchPages;
+            constexpr bool wideC2 = Page == 64 && !FullRate && PrefillC2;
             if (a.max_len <= (wideC2 ? kC2BandKeys : 3072u)) {
                 select(std::integral_constant<uint32_t, 8>{}, std::false_type{});
                 return;
             }
         }
-        if constexpr (online && MatchPages) {
+        if constexpr (online && PrefillC2) {
             // Relative token IDs through 65535 fit in one halfword.
             if (a.max_len <= 65536) {
                 select(std::integral_constant<uint32_t, 4>{}, std::false_type{});
@@ -199,7 +199,8 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
 }
 
 template <uint32_t T, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows, uint32_t Page, uint32_t Mode,
-          bool Compact64 = false, bool FullRate = false, bool MatchPages = false, uint32_t CandidateBlock = 0>
+          bool Compact64 = false, bool FullRate = false, bool PrefillC2 = false, uint32_t CandidateBlock = 0,
+          bool PreferLowerIndex = false>
 __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released = false) {
     AscendC::InitSocState();
     // Q/W does not read compressor outputs. Gate its first FIX on the
@@ -207,7 +208,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     // C2 can start Q/W before the compressor publishes the pre-RoPE
     // rows. Only the first FIX needs the AIV scratch to have drained.
     // The online C2 path has the same projection dependencies as compact C2.
-    constexpr bool kOnlineQ = Mode == 2 && MatchPages && Page == 64;
+    constexpr bool kOnlineQ = Mode == 2 && PrefillC2 && Page == 64;
     constexpr bool kEarlyQ = T == 4096 && Compact64 && !FullRate && (Mode == 1 || kOnlineQ) && Dr == 64;
     if constexpr (kEarlyQ) {
         if DG_IS_AIC {
@@ -326,7 +327,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
         static_assert(T == 4096 && (Mode == 1 || Mode == 4));
         // The host proved that every block fits. Mode 4 also skips Q/W
         // and token scoring. Both paths still update main and Index K.
-        decode_select<Page, Mode, T, Compact64, FullRate, MatchPages>(a);
+        decode_select<Page, Mode, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
         if DG_IS_AIV {
             // Reuse drained score storage. Eight logical rows occupy at
             // most 128 KiB, including the -1 padding of every output row.
@@ -371,7 +372,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),
             decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates));
     } else {
-        decode_select<Page, Mode, T, Compact64, FullRate, MatchPages>(a);
+        decode_select<Page, Mode, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
     }
 }
 

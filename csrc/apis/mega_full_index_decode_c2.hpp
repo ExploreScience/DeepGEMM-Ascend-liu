@@ -76,7 +76,8 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
     uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
-    uint32_t candidate_block_size) {
+    uint32_t candidate_block_size, bool prefer_lower_index) {
+    DJ_HOST_ASSERT(!prefer_lower_index || (Prefill && Ratio == 2));
     DJ_HOST_ASSERT(Ratio == 1 || (!kv_hidden && !candidate_blocks && !candidate_block_size));
     const auto& source = kv_hidden ? *kv_hidden : x;
     DJ_HOST_ASSERT(source.device() == x.device() &&
@@ -130,7 +131,8 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     const auto result = paged_topk_impl(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
-        block_table, max_context_len, indices, topk, schedule_meta, false, true, candidate_blocks, candidate_block_size, &cmp, Ratio);
+        block_table, max_context_len, indices, topk, schedule_meta, false, true, candidate_blocks, candidate_block_size,
+        &cmp, Ratio, prefer_lower_index);
     return {result.first, cmp.output};
 }
 
@@ -158,8 +160,11 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
     m.attr("mega_full_index_decode_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_yoco") = true;
+    m.attr("mega_full_index_prefill_c2_tie_break") = true;
     const auto bind = [&](const char* name, auto fn) {
-        m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV.",
+        m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV. "
+                        "Prefill C2 only: prefer_lower_index=True resolves ties by logical index "
+                        "like local dense MQA TopK. The default retains DeepSelect page order.",
               py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
           py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
           py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
@@ -170,7 +175,8 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
           py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
-          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0);
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("prefer_lower_index") = false);
     };
     bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
     bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);

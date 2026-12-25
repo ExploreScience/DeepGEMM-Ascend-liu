@@ -7,8 +7,8 @@ from test_index_prolog import dg
 from test_index_prolog_paged_mqa_logits_topk import inputs
 
 
-def prefix_topk(dg, args, cache, length, group, page):
-    """Decode prompt preparation resolves cutoff ties in DeepSelect page order."""
+def prefix_topk(dg, args, cache, length, group, page, *, prefer_lower_index=False):
+    """Use the model's local dense TopK or the Decode prefix DeepSelect rule."""
     keys = ("x", "qr", "wqb", "ww", "descale_qr", "descale_wqb", "rope_sin", "rope_cos", "softmax_scale")
     q, sf, weights = dg.indexer_prologue_qw(**{key: args[key] for key in keys})
     raw = cache.cpu().reshape(-1, page * 68)
@@ -21,6 +21,9 @@ def prefix_topk(dg, args, cache, length, group, page):
         query = (q[rows].view(torch.int8), sf[rows].view(torch.int16).reshape(-1, 2))
         lens = args["context_lens"][rows].flatten()
         inputs = (query, (data.npu(), scales.npu()), weights[rows].bfloat16(), torch.zeros_like(lens), lens)
+        if prefer_lower_index:
+            outputs.append(dg.fp8_fp4_mqa_logits_topk(*inputs, max_seqlen_k=65536, topk=512))
+            continue
         try:
             from deep_select.interface import topk
         except ModuleNotFoundError:
@@ -72,6 +75,13 @@ def test_fixed_index(dg, path, batch, length, page):
 @pytest.mark.parametrize("length", [6144, 32768])
 def test_prefill_c2_flat_scores(dg, length):
     check_fixed_index(dg, "prefill_c2", 1, length, 64, ties=True)
+
+
+@pytest.mark.parametrize("length,ties", [(6144, True), (8193, False), (50176, True)])
+def test_prefill_c2_tie_policy_switch(dg, length, ties):
+    # Same shape and JIT cache, different logical winner sets at the cutoff.
+    for local in (False, True, False):
+        check_fixed_index(dg, "prefill_c2", 1, length, 64, ties=ties, prefer_lower_index=local)
 
 
 @pytest.mark.parametrize("length,page,block,width,ties", [
@@ -139,7 +149,8 @@ def test_prefill_c1_compact_candidate_rows(dg, kept, length, width, ties):
 
 
 @torch.inference_mode()
-def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None, kept=None, *, empty_rows=()):
+def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None, kept=None, *,
+                      empty_rows=(), prefer_lower_index=False):
     prefill = path.startswith("prefill")
     ratio = 2 if path.endswith("c2") else 1
     t = 4096 if prefill else 96
@@ -199,7 +210,9 @@ def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None,
         cmp_ratio=ratio, start_pos_is_cu_k=ratio == 2)
     topk, _ = dg.index_prolog_paged_mqa_logits_topk(**dict(a, latent=ref, index_k_cache=index))
     if path == "prefill_c2" and length > 4096:
-        topk = prefix_topk(dg, a, index, length, group, page)
+        topk = prefix_topk(dg, a, index, length, group, page, prefer_lower_index=prefer_lower_index)
+    if prefer_lower_index:
+        c["prefer_lower_index"] = True
     if candidate:
         expected_blocks = blocks.clone()
         blocks.fill_(-8)
