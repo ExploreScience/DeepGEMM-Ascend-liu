@@ -27,7 +27,7 @@ __aicore__ inline void decode_rows_ready() {
 // A contiguous 128-query range makes the last core process the longest
 // causal rows. Distribute 32-query bands round-robin while still
 // splitting at request boundaries inside each band.
-template <uint32_t Page, uint32_t Queries, bool C2 = false>
+template <uint32_t Page, uint32_t Queries, bool C2 = false, bool Online = false>
 struct CompactPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32, true> {
     using Base = PagedMQALogitsScheduler<Queries, 512, Page, 32, true>;
 
@@ -48,7 +48,7 @@ struct CompactPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32,
     __aicore__ bool next_q_block(uint32_t& block, uint32_t& base, uint32_t& splits) {
         while (this->q_token_idx < 4096) {
             while (Base::next_q_block(block, base, splits)) {
-                if (this->request.context_len <= 512)
+                if (!Online && this->request.context_len <= 512)
                     continue;
                 return true;
             }
@@ -57,7 +57,7 @@ struct CompactPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32,
             // Stagger four waves of 32 bands. With 128-token pages an
             // eight-band step visits all four quarters of a causal prefix.
             const uint32_t band = (this->end_q_token_idx - 1) / 32;
-            this->q_token_idx = ((band & ~31u) + 32 + ((band + (Page == 64 ? 10 : 8)) & 31u)) * 32;
+            this->q_token_idx = ((band & ~31u) + 32 + ((band + (Page == 64 && !Online ? 10 : 8)) & 31u)) * 32;
             this->end_q_token_idx = this->q_token_idx + 32;
         }
         return false;
@@ -155,7 +155,11 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
             constexpr uint32_t tiles = decltype(count)::value;
             constexpr uint32_t capacity = tiles * mad_m / 32;
             const auto make_scheduler = [&](uint32_t core) __aicore__ {
-                if constexpr (bypass) {
+                if constexpr (online && MatchPages && Page == 64 && !decltype(wide)::value) {
+                    // Every core visits all four quarters of a causal prefix.
+                    // Online selection must also emit rows shorter than TopK.
+                    return CompactPrefillScheduler<Page, capacity, false, true>(core, a);
+                } else if constexpr (bypass) {
                     static_assert(T == 4096);
                     return CompactPrefillScheduler<Page, capacity, !FullRate>(core, a);
                 } else if constexpr (fixed512 && tiles == 8) {
@@ -200,7 +204,9 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     // AIV completion signal while allowing L1 fills and MAD to start.
     // C2 can start Q/W before the compressor publishes the pre-RoPE
     // rows. Only the first FIX needs the AIV scratch to have drained.
-    constexpr bool kEarlyQ = T == 4096 && Compact64 && !FullRate && Mode == 1 && Dr == 64;
+    // The online C2 path has the same projection dependencies as compact C2.
+    constexpr bool kOnlineQ = Mode == 2 && MatchPages && Page == 64;
+    constexpr bool kEarlyQ = T == 4096 && Compact64 && !FullRate && (Mode == 1 || kOnlineQ) && Dr == 64;
     if constexpr (kEarlyQ) {
         if DG_IS_AIC {
             wait_intra_block(PIPE_FIX, 0, 9);
@@ -230,7 +236,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     using Pos = std::conditional_t<Pos64, int64_t, int32_t>;
     const auto& kv = a.kv;
     using Store = qw_sparse::StoreSparseWeightsAt<176 * 1024>;
-    if constexpr (Compact64 && Mode == 1 && Dr == 64) {
+    if constexpr (Compact64 && (Mode == 1 || kOnlineQ) && Dr == 64) {
         const auto project_k = [&]() __aicore__ {
             index_k::run<512, NZ, Pos64, Dr, NeoX, 64, true, true, !FullRate>(
                 decode_ptr<bfloat16_t>(kv.out), decode_ptr<bfloat16_t>(a.wk), decode_ptr<bfloat16_t>(a.gamma),

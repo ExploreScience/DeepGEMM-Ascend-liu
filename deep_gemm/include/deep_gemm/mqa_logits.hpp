@@ -237,6 +237,8 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr bool kCompactBlocks = kCompact512 && kCandidateBlock != 0;
     constexpr bool kDecodeCandidates = kPagedBlockLimit != 0;
     constexpr bool kGroupWeights = kPairOnline || kCompact512 || kDecodeCandidates;
+    // Paired Prefill C2 selection uses 16-bit relative offsets through 64K.
+    constexpr bool kPrefix64 = kPageSize == 64 && kMatchPages && kPairOnline && !kWideIndices;
     constexpr bool kSingleSFOwner = kPairOnline || kDecodeCandidates;
     static_assert(!kDecodeCandidates || (kIsPaged && kCandidateBlock && kOnline && kWideIndices &&
                                           SPLIT_KV == 512 && MAD_M == 32 && kQHTilesOverride == 4));
@@ -247,7 +249,7 @@ __aicore__ inline void mqa_logits_core_impl(
     // For 64-token pages, let AIV prefetch scales in parallel with AIC KV loads during online selection.
     constexpr bool kDirectPageSF = kIsPaged && !kUseAscendKVLayout && kCompact && kIsFP4 &&
                                    kNumHeads == 32 && kHeadDim == 128 && SPLIT_KV == 512 &&
-                                   !(kPageSize == 64 && kOnline);
+                                   !(kPageSize == 64 && kOnline && !kPrefix64);
     constexpr bool kVectorPageSF = kIsPaged && !kUseAscendKVLayout && !kDirectPageSF;
     static_assert(kNumKVStages % 2 == 0, "Alternating SF ownership requires an even stage count");
     static_assert(SPLIT_KV == 256 or SPLIT_KV == 512, "Unsupported MQA KV tile");
@@ -287,7 +289,7 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr l0b_ptr<qk_dtype_t> l0b(SPLIT_KV, kHeadDim);
     // Two FP4 512 x 128 operands fit in L0B. Let MTE1 fill the next
     // split while Cube still consumes the previous operand.
-    constexpr bool kDoubleBufferKV = kDecodeCandidates || kCompactBlocks || kPrefillC2Bands || kBoundedDense || (kIsPaged && kUseAscendKVLayout) ||
+    constexpr bool kDoubleBufferKV = kPrefix64 || kDecodeCandidates || kCompactBlocks || kPrefillC2Bands || kBoundedDense || (kIsPaged && kUseAscendKVLayout) ||
                                      (!kIsFP4 && SPLIT_KV == 256);
     constexpr uint32_t kNumL0BStages = kDoubleBufferKV && l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
 
@@ -1177,7 +1179,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 // Consume full and final partial batches here.
                 for (uint32_t tile_idx = 0; tile_idx < (drain ? 1u : num_tiles); ++ tile_idx) {
                     if (!drain) {
-                        if constexpr (kCompact512 || kDecodeCandidates)
+                        if constexpr (kCompact512 || kDecodeCandidates || kPrefix64)
                             if ((tile_idx & 1u) != sub_id)
                                 continue;
                         bool active = false;
