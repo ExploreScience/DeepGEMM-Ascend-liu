@@ -93,6 +93,20 @@ def test_decode_c1_yoco_candidates(dg, length, page, block, width, ties):
     check_fixed_index(dg, "decode_c1", 16, length, page, ties, (block, width))
 
 
+@pytest.mark.parametrize("active,ties", [
+    ((), False),
+    (tuple(range(5)), True),
+    (tuple(range(6)), False),
+    (tuple(range(10)), False),
+    (tuple(range(11)), True),
+    ((0, 4, 9), True),   # Row 32 is empty but the second band has work.
+    ((2, 7, 15), False),  # Row 64 is empty but the last band has work.
+])
+def test_decode_c1_candidate_padding(dg, active, ties):
+    empty = tuple(i for i in range(96) if i // 6 not in active)
+    check_fixed_index(dg, "decode_c1", 16, 65542, 128, ties, (8, 2048), empty_rows=empty)
+
+
 @pytest.mark.parametrize("batch,length,page,block,width,ties", [
     (1, 4096, 128, 8, 2048, False),
     (1, 65542, 128, 8, 2048, True),

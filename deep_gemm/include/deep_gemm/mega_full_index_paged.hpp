@@ -95,24 +95,6 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
     }
 };
 
-static __aicore__ inline uint32_t decode_c2_rows_per_core(__gm__ uint32_t* lengths) {
-    // Each 32-row band corresponds to one more query per core.
-    // Padding can contain holes, so reject a shorter schedule
-    // if any row in the omitted suffix is still active.
-    const auto empty_band = [&](uint32_t first) __aicore__ {
-        if (lengths[first])
-            return false;
-        uint32_t any = 0;
-        #pragma unroll 4
-        for (uint32_t j = 1; j < 32; ++j)
-            any |= lengths[first + j];
-        return !any;
-    };
-    if (!empty_band(64))
-        return 3u;
-    return empty_band(32) ? 1u : 2u;
-}
-
 // SIMT compression lowers the mixed kernel UB ceiling to 224 KiB. Online
 // selection and fixed-512 compact selection both fit a 64-row MAD.
 template <uint32_t Page, uint32_t Mode, bool DecodeC2, uint32_t T = 96, bool Compact64 = false,
@@ -201,7 +183,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                         // leave the variable-width multiply on the fallback.
                         if (__builtin_expect(lengths[64] != 0, 1))
                             return schedule;
-                        const uint32_t rows = decode_c2_rows_per_core(lengths);
+                        const uint32_t rows = decode_rows_per_core(lengths);
                         // Keep the physical 96-row stride and absolute query IDs.
                         // Only the work interval changes. The zero-row pass above
                         // still writes all padded TopK outputs.
@@ -407,7 +389,8 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
                 return;
             }
         }
-        run_mqa_candidate_topk<32, Page, CandidateBlock, true, false, 0, false, 16640>(
+        constexpr bool dynamic_rows = T == 96 && Page == 128 && CandidateBlock == 8;
+        run_mqa_candidate_topk<32, Page, CandidateBlock, true, false, 0, false, 16640, false, dynamic_rows>(
             T, a.max_len, a.block_topk, 32, a.table_stride, a.page_stride,
             decode_ptr<uint8_t>(a.q), decode_ptr<uint8_t>(a.cache), decode_ptr<int16_t>(a.q_sf), nullptr,
             decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),

@@ -237,7 +237,7 @@ template <
     bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
     bool kGlobalIndices = false, bool kPairOnline = false, bool kCompact512 = false, bool kBypassShortRows = false,
     bool kPrefillC2Bands = false, bool kMatchPages = false, uint32_t kPagedBlockLimit = 0,
-    bool kTriple = false, bool kC2Layout = kMatchPages, bool kNarrowDecodeC2 = false
+    bool kTriple = false, bool kC2Layout = kMatchPages, bool kNarrowDecodeC2 = false, bool kFixedDecodeC1 = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -607,7 +607,11 @@ __aicore__ inline void mqa_logits_core_impl(
                     // Adjacent Decode cores reuse the same paged KV across a six-row request.
                     // C2 bands reuse the same physical pages even though the scheduler
                     // presents each query group as a single block.
-                    const asc_load_l2_cache_mode kv_load_hint = kPrefillC2Bands || kPairOnline || kDecodeCandidates || scheduler.has_multiple_q_blocks()
+                    // Three-row groups stream KV on two cores per request. Smaller
+                    // groups share a request across more cores and benefit from L2 reuse.
+                    const bool reuse_candidates = kDecodeCandidates && (!kFixedDecodeC1 || num_q_tokens_in_block < 3);
+                    const asc_load_l2_cache_mode kv_load_hint = kPrefillC2Bands || kPairOnline || reuse_candidates ||
+                                                                   scheduler.has_multiple_q_blocks()
                         ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
                     if constexpr (kIsPaged and kUseAscendKVLayout) {
@@ -1810,10 +1814,31 @@ __aicore__ inline void merge_tail(const S& s,__gm__ int32_t* tokens,__gm__ int32
     }
 }
 #endif
+
+// Both fixed Decode paths cover 96 physical queries on 32 cores.
+static __aicore__ inline uint32_t decode_rows_per_core(__gm__ uint32_t* lengths) {
+    // Each 32-row band corresponds to one more query per core.
+    // Padding can contain holes, so reject a shorter schedule
+    // if any row in the omitted suffix is still active.
+    const auto empty_band = [&](uint32_t first) __aicore__ {
+        if (lengths[first])
+            return false;
+        uint32_t any = 0;
+        #pragma unroll 4
+        for (uint32_t j = 1; j < 32; ++j)
+            any |= lengths[first + j];
+        return !any;
+    };
+    if (!empty_band(64))
+        return 3u;
+    return empty_band(32) ? 1u : 2u;
+}
+
 // The generic layout keeps its 32-head MAD for paged and projection paths.
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock,
           bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
-          bool kGlobalIndices = false, uint32_t kPagedBlockLimit = 0, bool kCompactBlocks = false>
+          bool kGlobalIndices = false, uint32_t kPagedBlockLimit = 0, bool kCompactBlocks = false,
+          bool kDecodeC1 = false>
 __aicore__ inline void run_mqa_candidate_topk(
     uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
@@ -1851,19 +1876,38 @@ __aicore__ inline void run_mqa_candidate_topk(
             return MQALogitsScheduler<rows, 512, kNumCores, true,
                                       (kCandidateBlock != 0 && kCandidateKV > 16384)>(
                 core_id, num_q, kv_length, bounds, ends_or_table, 32);
-        else
+        else {
 #if defined(DG_V6_YOCO_SPLIT)
             return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true, kPagedBlockLimit==16640 && kPageSize==128 && kCandidateBlock==8>(
                 core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length,work);
 #else
-            return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true>(
+            // Permute the five core-ID bits so adjacent query groups of a
+            // request use different physical core groups without moving KV.
+            if constexpr (kDecodeC1)
+                core_id = (core_id >> 2u) | ((core_id & 3u) << 3u);
+            auto schedule = PagedMQALogitsScheduler<4, 512, kPageSize, 32, true>(
                 core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length);
+            if constexpr (kDecodeC1) {
+                // Six queries per request, 32 cores. An active row 64 proves
+                // that the original three-row partition is required.
+                static_assert(kNumCores == 32 && kPageSize == 128 && kCandidateBlock == 8);
+                if (__builtin_expect(bounds[64] != 0, 1))
+                    return schedule;
+                const uint32_t span = decode_rows_per_core(bounds);
+                // Keep absolute row IDs for both outputs. The prepass above
+                // still initializes token and block padding for all 96 rows.
+                schedule.q_token_idx = span * core_id;
+                schedule.end_q_token_idx = schedule.q_token_idx + span;
+            }
+            return schedule;
 #endif
+        }
     };
     mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
                          true, true, true, !cached && !kCompactBlocks, rows * 32 / mad_m, wide, false, kCandidateBlock,
                          kRowMajorQSF, kRowMajorKVSF, kCandidateKV, kGlobalIndices,
-                         false, kCompactBlocks, false, false, kCompactBlocks, kPagedBlockLimit>(
+                         false, kCompactBlocks, false, false, kCompactBlocks, kPagedBlockLimit,
+                         false, kCompactBlocks, false, kDecodeC1>(
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(q)},
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
         gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},
