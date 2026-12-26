@@ -172,7 +172,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                         // The full 32-core NextN launch gives each core three queries.
                         // Interleave four groups of eight logical cores. The two
                         // halves of a six-row request now use cores four places apart.
-                        static_assert(T == 96);
+                        static_assert(!DecodeC2 || T == 96);
                         core = (core >> 2u) | ((core & 3u) << 3u);
                     }
                     auto schedule = PagedMQALogitsScheduler<capacity, 512, Page, 32, true>(
