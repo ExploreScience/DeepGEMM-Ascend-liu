@@ -131,20 +131,21 @@ __simd_callee__ inline void compact(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide
 
 // Intermediate banks need not resolve a small tie group. Retain every
 // boundary key in physical order and defer page ranking to final selection.
-__simd_callee__ inline uint32_t compact_prefix(__ubuf__ Bank<2048>* row, __ubuf__ Scratch* tmp,
+template <bool Wide = false, class RowT>
+__simd_callee__ inline uint32_t compact_prefix(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
                                               uint32_t count, __ubuf__ mqa_topk::PageOrder* order) {
     vector_uint16_t pivot, quota;
     mqa_topk::find_pivot<false>(row->keys, count, k, pivot, quota);
     // Neither the output buffer nor the gather scratch is live at this point.
-    static_assert(sizeof(Scratch) >= 2048 * sizeof(uint16_t) + 32);
+    static_assert(RowT::capacity <= 2048 && sizeof(ScratchFor<Wide>) >= 2048 * sizeof(uint16_t) + 32);
     auto* pool = reinterpret_cast<__ubuf__ uint16_t*>(tmp);
     auto* status = reinterpret_cast<__ubuf__ uint32_t*>(pool + 2048);
     const auto n = mqa_topk::filter_positions(row->keys, pool, count, pivot, status);
     if (n > k + kLanes) {
-        compact<false, true, true>(row, tmp, count, order);
+        compact<Wide, true, !Wide>(row, tmp, count, order);
         return k;
     }
-    vector_uint16_t keys[5], ids[5];
+    vector_uint16_t keys[5], ids[5], upper[5];
     uint32_t remaining = n;
     #pragma unroll
     for (uint32_t i = 0; i < 5; ++i) {
@@ -153,6 +154,8 @@ __simd_callee__ inline uint32_t compact_prefix(__ubuf__ Bank<2048>* row, __ubuf_
         asc_loadalign(pos, pool + i * kLanes);
         asc_gather(keys[i], row->keys, pos, active);
         asc_gather(ids[i], row->indices, pos, active);
+        if constexpr (Wide)
+            asc_gather(upper[i], row->upper_indices, pos, active);
     }
     asc_mem_bar(VLD_VST);
     remaining = n;
@@ -161,16 +164,20 @@ __simd_callee__ inline uint32_t compact_prefix(__ubuf__ Bank<2048>* row, __ubuf_
         const auto active = asc_update_mask_b16(remaining);
         asc_storealign(row->keys + i * kLanes, keys[i], active);
         asc_storealign(row->indices + i * kLanes, ids[i], active);
+        if constexpr (Wide)
+            asc_storealign(row->upper_indices + i * kLanes, upper[i], active);
     }
     asc_storealign_1st(row->threshold, pivot);
-    order->cutoff = 32;  // no page may lose an unresolved tie
+    if constexpr (!Wide)
+        order->cutoff = 32;  // no page may lose an unresolved tie
     asc_mem_bar(VST_VLD);
     return n;
 }
 
 // line is a 32-byte-aligned score tile. Only [offset, offset+count) is valid.
 // The caller sends each tile once and count never exceeds 512.
-template <bool Wide, bool MatchPages = false, bool InputKeys = false, bool ShortOrder = false, class RowT>
+template <bool Wide, bool MatchPages = false, bool InputKeys = false, bool ShortOrder = false,
+          bool LongDecode = false, class RowT>
 __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
                                __ubuf__ bfloat16_t* line, uint32_t offset,
                                uint32_t count, uint32_t relative_base,
@@ -202,7 +209,12 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
     }
     if (kept + count > RowT::capacity) {
         uint32_t survivors = k;
-        if constexpr (MatchPages && RowT::capacity == 2048) {
+        if constexpr (LongDecode) {
+            static_assert(Wide && MatchPages && InputKeys && std::is_same_v<RowT, DecodeRow>);
+            // Keep small tie groups intact. Resolve ties by page when the
+            // bank would overflow or when producing the final 512 indices.
+            survivors = compact_prefix<true>(row, tmp, kept, order);
+        } else if constexpr (MatchPages && RowT::capacity == 2048) {
             // Before crossing page 0, physical order already breaks every tie.
             // Preserve its priority for pruning subsequent all-equal tiles.
             if (relative_base <= 2048) {
@@ -250,15 +262,20 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
             asc_squeeze_and_storeunalign(ld, packed, ls, low, keep[j]);
         }
         asc_squeeze_and_storeunalign_finalize(ld, ls);
-        vector_uint16_t high;
-        asc_duplicate_scalar(high, uint16_t(relative_base >> 16), all);
-        asc_squeeze_and_storeunalign_init();
-        #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-            vector_uint16_t packed;
-            asc_squeeze_and_storeunalign(hd, packed, hs, high, keep[j]);
+        // The first three unfiltered tiles initialize the entire upper
+        // bank to zero. Compaction preserves zeros until the first 64K
+        // boundary. A 512-aligned tile cannot straddle that boundary.
+        if (!LongDecode || relative_base < RowT::capacity || relative_base >= 65536u) {
+            vector_uint16_t high;
+            asc_duplicate_scalar(high, uint16_t(relative_base >> 16), all);
+            asc_squeeze_and_storeunalign_init();
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                vector_uint16_t packed;
+                asc_squeeze_and_storeunalign(hd, packed, hs, high, keep[j]);
+            }
+            asc_squeeze_and_storeunalign_finalize(hd, hs);
         }
-        asc_squeeze_and_storeunalign_finalize(hd, hs);
         asc_storealign_squeeze_status(row->pending);
         row->count = kept;
         asc_mem_bar(VST_VLD);

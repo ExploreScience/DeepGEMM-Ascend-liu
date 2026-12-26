@@ -22,14 +22,14 @@ constexpr uint32_t kC1CompactKeys = 9216u;
 
 // Paged Decode starts at zero. Reuse the reduced keys in one VF for
 // both the block maxima and the online token selector, including the tail.
-template <uint32_t Block, uint32_t Capacity, bool Ordered>
+template <uint32_t Block, uint32_t Capacity, bool Ordered, bool LongDecode = false>
 __simd_vf__ inline void consume_decode_candidates(
     __ubuf__ mqa_online::DecodeRow* row, __ubuf__ mqa_online::WideScratch* tmp,
     __ubuf__ mqa_candidates::Row<Block, Capacity>* blocks, __ubuf__ bfloat16_t* line,
     uint32_t base, uint32_t count, uint32_t total) {
     mqa_candidates::reduce_keys<Block>(reinterpret_cast<__ubuf__ uint16_t*>(line),
                                        blocks->keys + base / Block, count, base + count == total);
-    mqa_online::consume_row<true, Ordered, true>(row, tmp, line, 0, count, base,
+    mqa_online::consume_row<true, Ordered, true, false, LongDecode>(row, tmp, line, 0, count, base,
                                                 Ordered ? &blocks->order : nullptr);
 }
 
@@ -347,7 +347,9 @@ __aicore__ inline void mqa_logits_core_impl(
     // Page64 C2: leave a third M64 x N512 score slot in UB so FIX
     // can keep publishing while a previous row is compacted by online TopK.
     // Narrow indices and four query tiles leave enough room for all three.
-    static_assert(!kTriple || ((kNarrowDecodeC2 || kPrefix64) && kNumQHTilesPerBlock == 4));
+    // Long Decode C1 uses three M32 slots per lane. The two-row AIV
+    // can run TopK while FIX publishes the next pair of score tiles.
+    static_assert(!kTriple || ((kNarrowDecodeC2 || kPrefix64 || kFixedDecodeC1) && kNumQHTilesPerBlock == 4));
     constexpr uint32_t kUBBudgetBytes = (kCompactFilter || kWideC2) ? 224 * 1024 :
                                          (kGroupWeights && !kTriple ? 208 : 248) * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
@@ -1025,7 +1027,10 @@ __aicore__ inline void mqa_logits_core_impl(
                 // reduced line. Neither selector touches ub_accum.
                 if constexpr ((kBoundedDense || kDecodeCandidates) && kOnline) {
                     set_intra_block(PIPE_V, sub_id, 2u * slot);
-                    ++consumed;
+                    if constexpr (kTriple)
+                        consumed = consumed == 2 ? 0 : consumed + 1;
+                    else
+                        ++consumed;
                 }
                 if constexpr (kOnline) {
                     auto* rows = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset);
@@ -1098,7 +1103,7 @@ __aicore__ inline void mqa_logits_core_impl(
                                     if (total > 4096) {
                                         if (begin == 1024)
                                             mqa_topk::build_page_order(order, rows[local].keys, total, 2);
-                                        consume_decode_candidates<kCandidateBlock, kBlockCapacity, true>(
+                                        consume_decode_candidates<kCandidateBlock, kBlockCapacity, true, kFixedDecodeC1 && !kShortDecodeC1>(
                                             rows + local, tmp, blocks, line, begin, end - begin, total);
                                     } else {
                                         consume_decode_candidates<kCandidateBlock, kBlockCapacity, false>(
@@ -1927,7 +1932,7 @@ __aicore__ inline void run_mqa_candidate_topk(
                          true, true, true, !cached && !kCompactBlocks, rows * 32 / mad_m, wide, false, kCandidateBlock,
                          kRowMajorQSF, kRowMajorKVSF, kCandidateKV, kGlobalIndices,
                          false, kCompactBlocks, false, false, kCompactBlocks, kPagedBlockLimit,
-                         false, kCompactBlocks, false, kDecodeC1>(
+                         kDecodeC1 && !kShortDecodeC1, kCompactBlocks, false, kDecodeC1>(
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(q)},
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
         gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},
