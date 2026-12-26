@@ -17,7 +17,7 @@ __simd_callee__ inline void pair_min(vector_uint16_t& result, vector_uint16_t a,
 }
 
 template <uint32_t Block>
-__simd_vf__ inline void reduce_tile(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* out,
+__simd_callee__ inline void reduce_keys(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* out,
                                     uint32_t count, bool last) {
     static_assert(Block == 8 || Block == 16);
     const auto all = asc_create_mask_b16(PAT_ALL);
@@ -50,6 +50,12 @@ __simd_vf__ inline void reduce_tile(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* 
     uint32_t n = (count + Block - 1) / Block;
     asc_storealign(out, maxima, asc_update_mask_b16(n));
     asc_mem_bar(VST_VLD);
+}
+
+template <uint32_t Block>
+__simd_vf__ inline void reduce_tile(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* out,
+                                    uint32_t count, bool last) {
+    reduce_keys<Block>(keys, out, count, last);
 }
 
 template <uint32_t Block, uint32_t Capacity = kMaxBlocks>

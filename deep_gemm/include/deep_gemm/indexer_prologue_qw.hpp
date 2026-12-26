@@ -121,11 +121,12 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
 // Q heads in a group share the activation and its scales in L1. The short
 // Ascend 950 schedule sends each 128-channel head to the Vector as it finishes.
 // Larger groups project adjacent heads together and send each pair with one FIX.
-template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
+template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads, bool kVectorFence = false>
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
-                                             uint32_t tokens, uint32_t& sequence, NDInputs nd) {
+                                             uint32_t tokens, uint32_t& sequence, NDInputs nd,
+                                             uint32_t row_base = 0) {
     constexpr uint32_t kM = 128, kK = 1280;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     // Publish each of the short core's two heads to the AIVs as soon as it is complete.
@@ -143,9 +144,9 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
     static_assert(2 * kScoreSlotBytes <= kSinOffset);
     static_assert(kStoreHeads % kHeadsPerProjection == 0 && kGroupHeads % kStoreHeads == 0 &&
                   32 % kGroupHeads == 0);
-    const uint32_t tiles = ceil_div(tokens, kM);
+    const uint32_t tiles = ceil_div(tokens - row_base, kM);
     for (uint32_t task = block_idx; task < tiles * kGroups; task += get_block_num()) {
-        const uint32_t row = task % tiles * kM, head = task / tiles * kGroupHeads;
+        const uint32_t row = row_base + task % tiles * kM, head = task / tiles * kGroupHeads;
         const uint32_t rows = min(kM, tokens - row);
         const uint32_t issued_m = rows <= 32 ? aligned(rows, FRAC_MN) : aligned(rows, 32u);
         if DG_IS_AIC {
@@ -226,14 +227,22 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
             constexpr uint32_t scale_pitch = aligned(kStoreHeads * 4u, 32u);
             constexpr ub_ptr<float> sine(64, 64, kSinOffset), cosine(64, 64, kCosOffset);
             // Gather all packed Q and scale records of this group before their two GM stores.
-            constexpr ub_ptr<uint8_t> packed(kMaxRowsPerAiv, kStoreHeads * 64, kPackedOffset);
-            constexpr ub_ptr<uint8_t> scale(kMaxRowsPerAiv, scale_pitch, packed.offset(1));
-            static_assert(scale.offset(1) <= UBSizeBytes - 8 * 1024);
+            constexpr ub_ptr<uint8_t> packed_base(kMaxRowsPerAiv, kStoreHeads * 64, kPackedOffset);
+            // Four heads per band leave room for two packed outputs.
+            // Wait on each store only when V needs that slot again.
+            constexpr uint32_t slots = kVectorFence && kStoreHeads == 4 ? 2 : 1;
+            constexpr ub_ptr<uint8_t> scale_base(kMaxRowsPerAiv, scale_pitch, packed_base.offset(slots));
+            static_assert(scale_base.offset(slots) <= UBSizeBytes - 8 * 1024);
             if (valid) {
                 load_rope<kND>(sn, cs, nd, first, valid);
             }
-            // One row tile can keep its RoPE tables while retiring two independent 16-head bands.
+            // Reuse the RoPE tables across all output bands of this row tile.
             for (uint32_t band = 0; band < kGroupHeads; band += kStoreHeads) {
+                const uint32_t slot = band / kStoreHeads % slots;
+                const auto packed = packed_base[slot];
+                const auto scale = scale_base[slot];
+                if (slots == 2 && band >= 2 * kStoreHeads && valid)
+                    asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(slot));
                 for (uint32_t h = 0; h < kStoreHeads; h += kHeadsPerProjection) {
                     const uint32_t out = sequence & 1;
                     wait_intra_block(PIPE_V, sub, out);
@@ -254,8 +263,17 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                     const uint64_t offset = first * 32 + head + band;
                     copy_ub_to_gm(q + offset * 64, packed, valid, kStoreHeads * 64, 32 * 64);
                     copy_ub_to_gm(qsf + offset * 4, scale, valid, kStoreHeads * 4, 32 * 4);
-                    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-                    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    // Intermediate bands reuse the packed buffers only from V.
+                    // Let scalar issue proceed while MTE3 drains the previous band.
+                    if (slots == 2 && band + 2 * kStoreHeads < kGroupHeads) {
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(slot));
+                    } else if (slots == 1 && kVectorFence && band + kStoreHeads < kGroupHeads) {
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                        asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                    } else {
+                        asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                        asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    }
                 }
             }
         }
@@ -279,7 +297,8 @@ struct StoreFloatWeights {
 };
 
 template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
-          uint32_t kStoreHeads = 16, bool kND = false>
+          uint32_t kStoreHeads = 16, bool kND = false, bool kVectorFence = false,
+          bool kCompactTail = false, bool kSplit512 = false>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
@@ -336,15 +355,41 @@ __aicore__ inline void run(
     // With one token tile, 16 cores each project a distinct pair of Q heads.
     // Other cores compute disjoint W row ranges during the Q projection.
     const bool concurrent = tokens <= kQRows && get_block_num() >= 24;
-    if (concurrent) {
+    if constexpr (kSplit512) {
+        // The compact C1 launcher guarantees 513..640 queries and 32 cores.
+        static_assert(kCompactTail && !kWFirst);
+        project_q_head_groups<kND, 4>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                       q, descale_q, 512, sequence, nd);
+        project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                       q, descale_q, tokens, sequence, nd, 512);
+    } else if (concurrent) {
         if (block_idx < 16)
             project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q,
                                          tokens, sequence, nd);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     } else if (tokens % (kQRows * get_block_num()) == 0) {
         // Whole waves of row tiles give every core a complete 32-head row tile.
-        project_q_head_groups<kND, 32, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
+        project_q_head_groups<kND, 32, kStoreHeads, kVectorFence>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
                                                     descale_q, tokens, sequence, nd);
+#endif
+    } else if (kCompactTail && get_block_num() == 32 &&
+               ((tokens > 1024 && tokens <= 1152) || (tokens > 2048 && tokens <= 2176))) {
+        // One full wave of 128-row tiles. Split the partial tile over 16
+        // cores instead of assigning another full head group to two cores.
+        const uint32_t full = tokens > 2048 ? 2048 : 1024;
+        if (full == 2048)
+            project_q_head_groups<kND, 16, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                               q, descale_q, full, sequence, nd);
+        else
+            project_q_head_groups<kND, 8>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                           q, descale_q, full, sequence, nd);
+        project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                       q, descale_q, tokens, sequence, nd, full);
+#if defined(DG_V6_YOCO_SPLIT)
+    } else if (kCompactTail && (tokens == 135 || tokens == 268 || tokens == 269)) {
+        // Sixteen head pairs per 128-row tile give 32 or 48 Q tasks.
+        project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q,
+                                       tokens, sequence, nd);
 #endif
     } else if (tokens >= 256) {
         project_q_head_groups<kND, 16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
@@ -357,7 +402,9 @@ __aicore__ inline void run(
     const uint32_t w_rows = tokens <= 128 ? 16u : wide_w ? kQRows : kBlockM;
     const uint32_t w_begin = concurrent ? 16u : 0u;
     if (!kWFirst && block_idx >= w_begin) {
-        const uint32_t first = (block_idx - w_begin) * w_rows;
+        // Put the extra W tiles on the cores without a Q tail.
+        const uint32_t first = (kCompactTail && !concurrent ? get_block_num() - 1 - block_idx
+                                                           : block_idx - w_begin) * w_rows;
         const uint32_t stride = (get_block_num() - w_begin) * w_rows;
         for (uint32_t start = first; start < tokens; start += stride)
             run_tile(std::false_type{}, start, 0, min(w_rows, tokens - start), true);

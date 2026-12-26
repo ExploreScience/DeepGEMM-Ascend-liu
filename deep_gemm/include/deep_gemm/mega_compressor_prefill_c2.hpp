@@ -7,7 +7,7 @@ namespace deep_gemm::mega_compressor {
 
 template <uint32_t Hidden, uint32_t Cores, uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool IndexBF16>
 // True when the fast path also handled the optional W32 projection.
-__aicore__ __forceinline__ bool run_prefill_kv(const LaunchArgs& args) {
+__aicore__ __forceinline__ bool run_prefill_kv(const LaunchArgs& args, bool* released = nullptr) {
     const auto& a = args.kv;
     if constexpr (Hidden == 5120 && Ratio == 2 && Cores == 32) {
         const bool prime = !args.w_index && a.state && a.wgate && a.cu_out &&
@@ -42,7 +42,7 @@ __aicore__ __forceinline__ bool run_prefill_kv(const LaunchArgs& args) {
             }
             const bool aligned = boundaries % (kProjectionRows / 2) == 0;
             if (ok && prev == a.tokens && aligned) {
-                run_pooled_prefill<RecordBytes, RotaryDim, Neox, IndexBF16>(a, 0, args.w_index, args.index_out);
+                run_pooled_prefill<RecordBytes, RotaryDim, Neox, IndexBF16>(a, 0, args.w_index, args.index_out, released);
                 return true;
             }
         #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
@@ -66,7 +66,7 @@ __aicore__ __forceinline__ bool run_prefill_kv(const LaunchArgs& args) {
             if (start >= 0 && start % 2 == 0 && block < a.state_blocks && out[0] == 0 && out[1] == 2048 &&
                 (!seq || (seq[0] == 0 && seq[1] == 4096)) &&
                 (!a.used || reinterpret_cast<__gm__ const int32_t*>(a.used)[0] == 4096)) {
-                run_pooled_prefill<RecordBytes, RotaryDim, Neox, IndexBF16>(a, uint32_t(start), args.w_index, args.index_out);
+                run_pooled_prefill<RecordBytes, RotaryDim, Neox, IndexBF16>(a, uint32_t(start), args.w_index, args.index_out, released);
                 return true;
             }
         }
