@@ -95,9 +95,27 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
     }
 };
 
+static __aicore__ inline uint32_t decode_c2_rows_per_core(__gm__ uint32_t* lengths) {
+    // Each 32-row band corresponds to one more query per core.
+    // Padding can contain holes, so reject a shorter schedule
+    // if any row in the omitted suffix is still active.
+    const auto empty_band = [&](uint32_t first) __aicore__ {
+        if (lengths[first])
+            return false;
+        uint32_t any = 0;
+        #pragma unroll 4
+        for (uint32_t j = 1; j < 32; ++j)
+            any |= lengths[first + j];
+        return !any;
+    };
+    if (!empty_band(64))
+        return 3u;
+    return empty_band(32) ? 1u : 2u;
+}
+
 // SIMT compression lowers the mixed kernel UB ceiling to 224 KiB. Online
 // selection and fixed-512 compact selection both fit a 64-row MAD.
-template <uint32_t Page, uint32_t Mode, uint32_t T = 96, bool Compact64 = false,
+template <uint32_t Page, uint32_t Mode, bool DecodeC2, uint32_t T = 96, bool Compact64 = false,
           bool FullRate = false, bool PrefillC2 = false, bool PreferLowerIndex = false>
 __aicore__ inline void decode_select(const DecodeC2Args& a) {
     auto* lengths = decode_ptr<uint32_t>(a.lengths);
@@ -154,6 +172,9 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
         const auto select = [&](auto count, auto wide) __aicore__ {
             constexpr uint32_t tiles = decltype(count)::value;
             constexpr uint32_t capacity = tiles * mad_m / 32;
+            constexpr bool narrow_decode = DecodeC2 && online && Page == 64 && !decltype(wide)::value;
+            constexpr bool triple_scores = narrow_decode ||
+                (T == 4096 && Compact64 && !FullRate && online && PrefillC2 && Page == 64 && !decltype(wide)::value);
             const auto make_scheduler = [&](uint32_t core) __aicore__ {
                 if constexpr (online && PrefillC2 && Page == 64 && !decltype(wide)::value) {
                     // Every core visits all four quarters of a causal prefix.
@@ -165,16 +186,36 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                 } else if constexpr (fixed512 && tiles == 8) {
                     return BalancedPrefillScheduler<Page, capacity>(core, a);
                 } else {
-                    return PagedMQALogitsScheduler<capacity, 512, Page, 32, true>(
+                    if constexpr (narrow_decode) {
+                        // The full 32-core NextN launch gives each core three queries.
+                        // Interleave four groups of eight logical cores. The two
+                        // halves of a six-row request now use cores four places apart.
+                        static_assert(T == 96);
+                        core = (core >> 2u) | ((core & 3u) << 3u);
+                    }
+                    auto schedule = PagedMQALogitsScheduler<capacity, 512, Page, 32, true>(
                         core, T, lengths, requests, nullptr, table, a.table_stride, a.page_stride, a.max_len);
+                    if constexpr (narrow_decode) {
+                        // With 11 or more packed six-row requests, query 64
+                        // is live. Keep the original three-row partition and
+                        // leave the variable-width multiply on the fallback.
+                        if (__builtin_expect(lengths[64] != 0, 1))
+                            return schedule;
+                        const uint32_t rows = decode_c2_rows_per_core(lengths);
+                        // Keep the physical 96-row stride and absolute query IDs.
+                        // Only the work interval changes. The zero-row pass above
+                        // still writes all padded TopK outputs.
+                        schedule.q_token_idx = rows * core;
+                        schedule.end_q_token_idx = schedule.q_token_idx + rows;
+                    }
+                    return schedule;
                 }
             };
             mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, Page, false, decltype(make_scheduler),
                                  true, true, true, online, tiles, decltype(wide)::value, false, 0, true, false,
                                  0, false, online, fixed512, bypass,
                                  fixed512 && !FullRate && Page == 64 && tiles == 8, PrefillC2 && !PreferLowerIndex, 0,
-                                 T == 4096 && Compact64 && !FullRate && online && PrefillC2 &&
-                                     Page == 64 && !decltype(wide)::value, PrefillC2>(
+                                 triple_scores, PrefillC2, narrow_decode>(
                 {64, a.q}, {64, a.cache}, decode_ptr<int16_t>(a.q_sf),
                 decode_ptr<int16_t>(a.cache + Page * 64), {32, a.w}, {512, a.tokens}, make_scheduler, 512);
         };
@@ -187,7 +228,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                 return;
             }
         }
-        if constexpr (online && PrefillC2) {
+        if constexpr (online && (PrefillC2 || (DecodeC2 && Page == 64))) {
             // Relative token IDs through 65535 fit in one halfword.
             if (a.max_len <= 65536) {
                 select(std::integral_constant<uint32_t, 4>{}, std::false_type{});
@@ -327,7 +368,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
         static_assert(T == 4096 && (Mode == 1 || Mode == 4));
         // The host proved that every block fits. Mode 4 also skips Q/W
         // and token scoring. Both paths still update main and Index K.
-        decode_select<Page, Mode, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
+        decode_select<Page, Mode, /*DecodeC2=*/false, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
         if DG_IS_AIV {
             // Reuse drained score storage. Eight logical rows occupy at
             // most 128 KiB, including the -1 padding of every output row.
@@ -372,7 +413,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),
             decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates));
     } else {
-        decode_select<Page, Mode, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
+        decode_select<Page, Mode, /*DecodeC2=*/false, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
     }
 }
 

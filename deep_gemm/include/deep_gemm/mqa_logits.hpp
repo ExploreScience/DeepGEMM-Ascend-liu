@@ -88,7 +88,7 @@ __simd_callee__ inline void vf_mqa_logits_store_bf16(
 }
 
 template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries,
-          uint32_t kKeyStride = 0>
+          uint32_t kKeyStride = 0, bool kPairPageSwap = false>
 __simd_vf__ inline void vf_mqa_logits_reduce(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights,
     __ubuf__ bfloat16_t* line,
@@ -139,7 +139,25 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
     }
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        if constexpr (kKeyStride) {
+        if constexpr (kPairPageSwap) {
+            // Both queries use the same page pair. Restore their logical
+            // order with one interleave before encoding the two TopK keys.
+            static_assert(kKeyStride && kPageSize == 64 && kNumQueries == 2);
+            vector_bfloat16_t low, high, swapped[2];
+            asc_intlv(low, high, sum[vec_idx][0], sum[vec_idx][1]);
+            asc_deintlv(swapped[0], swapped[1], high, low);
+            uint32_t swap_elems = ((reversed_pairs >> vec_idx) & 1u) * kNumElemsPerVecReg;
+            const auto swap_mask = asc_update_mask_b16(swap_elems);
+            #pragma unroll
+            for (uint32_t i = 0; i < 2; ++i) {
+                vector_bfloat16_t ordered;
+                vector_uint16_t key;
+                asc_select(ordered, swapped[i], sum[vec_idx][i], swap_mask);
+                mqa_online::make_key(key, reinterpret_cast<vector_uint16_t&>(ordered), key_flip, key_zero);
+                asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(line) + i * kKeyStride + vec_idx * kNumElemsPerVecReg,
+                               key, mask);
+            }
+        } else if constexpr (kKeyStride) {
             #pragma unroll
             for (uint32_t query_idx = 0; query_idx < kNumQueries; ++query_idx) {
                 auto& bits = reinterpret_cast<vector_uint16_t&>(sum[vec_idx][query_idx]);
@@ -173,7 +191,7 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
 }
 
 template <uint32_t kPageSize, uint32_t kNumQTokensPerTile, uint32_t kNumHeads, uint32_t SPLIT_KV,
-          uint32_t kKeyStride = 0>
+          uint32_t kKeyStride = 0, bool kPairPageSwap = false>
 __aicore__ inline uint32_t mqa_logits_reduce_queries(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weight,
     __ubuf__ bfloat16_t* line,
@@ -186,7 +204,7 @@ __aicore__ inline uint32_t mqa_logits_reduce_queries(
         constexpr uint32_t kNumElems = decltype(num_elems)::value;
         if constexpr (kNumQTokensPerTile >= 2) {
             if (q_token_idx + 1 < kNumQTokensPerTile and q_token_idx + 1 < num_q_tokens_in_tile) {
-                vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 2, kKeyStride>(
+                vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 2, kKeyStride, kPairPageSwap>(
                     score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
                 num_reduced_queries = 2;
                 return;
@@ -219,7 +237,7 @@ template <
     bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
     bool kGlobalIndices = false, bool kPairOnline = false, bool kCompact512 = false, bool kBypassShortRows = false,
     bool kPrefillC2Bands = false, bool kMatchPages = false, uint32_t kPagedBlockLimit = 0,
-    bool kTriple = false, bool kC2Layout = kMatchPages
+    bool kTriple = false, bool kC2Layout = kMatchPages, bool kNarrowDecodeC2 = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -320,10 +338,10 @@ __aicore__ inline void mqa_logits_core_impl(
     // Eight local rows grow by 1024 halfwords each. Use the same 224 KiB
     // limit as filtered C2, retaining both FIX slots and separate DMA outputs.
     constexpr bool kWideC2 = kPrefillC2Bands && kC2Layout;
-    // Prefill C2 Page64: leave a third M64 x N512 score slot in UB so FIX
+    // Page64 C2: leave a third M64 x N512 score slot in UB so FIX
     // can keep publishing while a previous row is compacted by online TopK.
     // Narrow indices and four query tiles leave enough room for all three.
-    static_assert(!kTriple || (kPrefix64 && kNumQHTilesPerBlock == 4));
+    static_assert(!kTriple || ((kNarrowDecodeC2 || kPrefix64) && kNumQHTilesPerBlock == 4));
     constexpr uint32_t kUBBudgetBytes = (kCompactFilter || kWideC2) ? 224 * 1024 :
                                          (kGroupWeights && !kTriple ? 208 : 248) * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
@@ -352,8 +370,10 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr ub_ptr<bfloat16_t> ub_logits_head(1, asc_get_vf_len() / sizeof(bfloat16_t), ub_logits.offset(2 * kNumScoreStages));
     constexpr ub_ptr<int16_t> ub_sf_kv(kSFUBRows, kSFPairs, ub_logits_head.offset(1));
 
-    // Reserve flags 0/1 for scores/exit.
-    constexpr uint32_t kSFIntraFlagBase = 3;
+    // Score credits use 0, 2 and (with three slots) 4. Flag 1 joins the AIVs.
+    // Decode prefetches scale factors through separate MTE3/MTE1 flags.
+    constexpr uint32_t kSFIntraFlagBase = kTriple && kVectorPageSF ? 5u : 3u;
+    static_assert(!kRing || !kVectorPageSF || kSFIntraFlagBase > 2u * (kAccumSlots - 1));
     static_assert(l1_sf_kv.offset(kIsPaged and kUseAscendKVLayout ? 0 : kNumKVStages) <= L1SizeBytes, "L1 overflow");
     static_assert(l0a.offset(kNumQHTilesPerBlock) <= L0ASizeBytes, "L0A overflow");
     static_assert(l0b.offset(kNumL0BStages) <= L0BSizeBytes, "L0B overflow");
@@ -376,7 +396,11 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kPackedOffset = kPositionsOffset + kPositionCount * sizeof(uint16_t);
     static_assert(!kSelect || kCompact || kSelectionOffset + MQATopKState::kBytes <= kUBBudgetBytes, "TopK UB overflow");
     constexpr bool kPageOnline = kMatchPages && kPairOnline;
-    constexpr bool kPagePair = kC2Layout && kPairOnline && !kWideIndices;
+    // Reuse the paired uint16_t banks and deferred counts for Decode, but
+    // keep its AIV scale prefetch and logical token order independent of Prefill.
+    static_assert(!kNarrowDecodeC2 || (kPageSize == 64 && kPairOnline && !kWideIndices &&
+                                      !kC2Layout && !kMatchPages && kTriple));
+    constexpr bool kPagePair = (kC2Layout && kPairOnline && !kWideIndices) || kNarrowDecodeC2;
     using OnlineRow = std::conditional_t<kDecodeCandidates, mqa_online::DecodeRow,
         std::conditional_t<kPagePair, mqa_online::PrefixRow, mqa_online::RowFor<kWideIndices, kGlobalIndices>>>;
     using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
@@ -422,7 +446,13 @@ __aicore__ inline void mqa_logits_core_impl(
     const gm_ptr<qk_dtype_t, Major::K> kv_t(kv.stride_outer, kv.addr, kv.stride_batch);
     uint32_t q_block_idx, kv_token_base, num_kv_splits;
     if ASCEND_IS_AIC {
-        asc_set_mmad_direction_n();
+        if constexpr (kNarrowDecodeC2) {
+            asc_set_mmad_direction_m();
+            // All score tiles use the same row-major NZ-to-ND conversion.
+            asc_set_l0c2gm_nz2nd(1, 0, 0);
+        } else {
+            asc_set_mmad_direction_n();
+        }
         bool keys_pending = false;
         if constexpr (kPrefillC2Bands)
             keys_pending = scheduler.contiguous;
@@ -503,6 +533,18 @@ __aicore__ inline void mqa_logits_core_impl(
             }
             asc_sync_notify(PIPE_MTE1, PIPE_M, q_ready_event_idx);
 
+            // Decode C2 assigns at most three rows per core. The two
+            // MAD tiles cover rows [0, 1] and [2]. Cache the exclusive
+            // ends once per request, including invalid and split requests.
+            uint32_t pair_end = 0, tail_end = 0;
+            if constexpr (kNarrowDecodeC2) {
+                pair_end = scheduler.get_kv_token_end(q_base);
+                if (num_q_tokens_in_block >= 2)
+                    pair_end = max(pair_end, scheduler.get_kv_token_end(q_base + 1));
+                if (num_q_tokens_in_block == 3)
+                    tail_end = scheduler.get_kv_token_end(q_base + 2);
+            }
+
             // Skip score tiles outside all query ranges.
             const auto is_tile_active = [&](uint32_t q_tile_base, uint32_t kv_idx, uint32_t kv_end) __aicore__ -> bool {
                 if constexpr (kOnline && !kIsPaged) {
@@ -528,10 +570,11 @@ __aicore__ inline void mqa_logits_core_impl(
             for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
                 if constexpr (kPairOnline || kDecodeCandidates) {
                     // Warm the next page-table cache line without touching padding.
-                    if (kv_split_idx + 4 < num_kv_splits) {
+                    constexpr uint32_t lead = kNarrowDecodeC2 ? 8u : 4u;
+                    if (kv_split_idx + lead < num_kv_splits) {
                         const auto* page = scheduler.block_table +
                             static_cast<uint64_t>(scheduler.request.q_token_start) * scheduler.block_table_row_stride +
-                            scheduler.get_kv_token_offset(kv_token_base, kv_split_idx + 4) / kPageSize;
+                            scheduler.get_kv_token_offset(kv_token_base, kv_split_idx + lead) / kPageSize;
                         const uintptr_t line = reinterpret_cast<uintptr_t>(page) & ~uintptr_t{63};
                         asc_datacache_preload(reinterpret_cast<__gm__ uint64_t*>(line), 0);
                     }
@@ -640,8 +683,12 @@ __aicore__ inline void mqa_logits_core_impl(
                 const auto publish_tile = [&](uint32_t qh_tile_idx, uint32_t lane) __aicore__ {
                     const uint32_t qh_base = qh_tile_idx * MAD_M;
                     const uint32_t q_tile_base = qh_base / kNumHeads;
-                    if (!is_tile_active(q_tile_base, kv_idx, kv_idx + actual_kv))
+                    if constexpr (kNarrowDecodeC2) {
+                        if (kv_idx >= (lane ? tail_end : pair_end))
+                            return;
+                    } else if (!is_tile_active(q_tile_base, kv_idx, kv_idx + actual_kv)) {
                         return;
+                    }
 
                     const uint32_t num_m_rows = min(MAD_M, num_qh_rows_in_block - qh_base);
                     const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
@@ -654,9 +701,16 @@ __aicore__ inline void mqa_logits_core_impl(
                     if (kRing || !accum_stage_idx)
                         wait_intra_block(PIPE_FIX, accum_owner, score_flag);
                     const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, score_pitch);
-                    copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
-                                   accum_owner, infer_quant_mode<bfloat16_t, float>(), true, false,
-                                   asc_unit_flag_mode::ENABLE_UPDATE);
+                    if constexpr (kNarrowDecodeC2) {
+                        asc_copy_l0c2ub(accum_tile.ptr(), l0c_tile.ptr(), issued_n, num_m_rows,
+                            accum_tile.shape_n, l0c_tile.shape_m, accum_owner, asc_dual_dst_mode::DUAL_DST_DISABLE,
+                            asc_unit_flag_mode::ENABLE_UPDATE, infer_quant_mode<bfloat16_t, float>(),
+                            asc_relu_pre_mode::NORMAL, false, true, false, false);
+                    } else {
+                        copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
+                                       accum_owner, infer_quant_mode<bfloat16_t, float>(), true, false,
+                                       asc_unit_flag_mode::ENABLE_UPDATE);
+                    }
                     set_intra_block(PIPE_FIX, accum_owner, score_flag);
                     if constexpr (kTriple) {
                         auto& next = published[accum_owner];
@@ -667,7 +721,10 @@ __aicore__ inline void mqa_logits_core_impl(
                     ++ num_active_tiles;
                     cd_stage_idx = (cd_stage_idx + 1) % kNumCDStages;
                 };
-                if constexpr (kTriple) {
+                if constexpr (kNarrowDecodeC2) {
+                    publish_tile(0, 0);
+                    publish_tile(1, 1);
+                } else if constexpr (kTriple) {
                     // One complete BF16 tile per lane. Never hold one AIV's
                     // credit while waiting for the other half of a split.
                     for (uint32_t tile = 0; tile < num_qh_tiles_in_block; tile += 2) {
@@ -951,7 +1008,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
                 for (uint32_t q_token_idx = 0; q_token_idx < desc.num_q_tokens_in_tile;)
                     q_token_idx += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV,
-                                                              kOrderedOnline ? SPLIT_KV : 0u>(
+                                                              kOrderedOnline ? SPLIT_KV : 0u, kNarrowDecodeC2>(
                         ub_accum[slot].ptr(), weight, lines + q_token_idx * SPLIT_KV,
                         q_token_idx, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
                 // FIX can refill this score slot while the selectors read the
@@ -1242,7 +1299,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 for (uint32_t tile_idx = kTriple && !drain ? sub_id : 0; tile_idx < (drain ? 1u : num_tiles);
                      tile_idx += kTriple ? 2u : 1u) {
                     if (!drain) {
-                        if constexpr (kCompact512 || kDecodeCandidates || (kPrefix64 && !kTriple))
+                        if constexpr (kCompact512 || kDecodeCandidates || (kPrefix64 && !kTriple) || kNarrowDecodeC2)
                             if ((tile_idx & 1u) != sub_id)
                                 continue;
                         bool active = false;

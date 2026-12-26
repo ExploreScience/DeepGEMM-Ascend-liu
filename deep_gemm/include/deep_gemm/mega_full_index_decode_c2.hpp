@@ -61,8 +61,18 @@ __global__ __mix__(1, 2) void mega_full_index_decode_c2(DecodeC2Args) {
             nullptr, 96, 96, a.k_begin, a.scale, Page, a.pages, a.page_stride, 512, a.w_stride, a.trig_stride,
             a.eps_hi, a.eps_lo);
     }
+    if constexpr (Page == 64 && Mode == 2) {
+        if (a.max_len <= 65536) {
+            // Probe the same immutable metadata as the upcoming MQA scheduler.
+            const auto touch = [&](uint32_t row) __aicore__ {
+                const auto line = (a.lengths + row * sizeof(uint32_t)) & ~uintptr_t{63};
+                asc_datacache_preload(reinterpret_cast<__gm__ uint64_t*>(line), 0);
+            };
+            touch(64);
+        }
+    }
     decode_rows_ready<10>();
-    decode_select<Page, Mode>(a);
+    decode_select<Page, Mode, /*DecodeC2=*/true>(a);
 #endif
 }
 

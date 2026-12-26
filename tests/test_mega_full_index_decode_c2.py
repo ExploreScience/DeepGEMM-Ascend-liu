@@ -50,6 +50,7 @@ def make_decode_case(dg, length, page, padded):
     (8192, 64, False),      # full-row selection upper bound
     (8193, 64, False),      # online selection with a one-key tail
     (8193, 128, True),      # masked requests and a partial second query
+    (65535, 64, True),      # masked requests, last partial uint16 page
     (65536, 64, False),     # last unsigned 16-bit key
     (65537, 64, False),     # first key requiring high index bits
     (32771, 64, False),     # 65536 cached raw tokens plus six verification rows
@@ -61,7 +62,7 @@ def test_decode_c2_parity(dg, length, page, padded):
     check_composition(dg, args, cmp)
 
 
-@pytest.mark.parametrize("length", [32771, 65537])
+@pytest.mark.parametrize("length", [8193, 32771, 65535, 65536, 65537])
 @torch.inference_mode()
 def test_decode_c2_mixed_final_rows(dg, length):
     args, cmp = make_decode_case(dg, length, 64, False)
@@ -74,6 +75,33 @@ def test_decode_c2_mixed_final_rows(dg, length):
         args["context_lens"], 32, args["indices"])
     args["qr"].zero_()
     check_composition(dg, args, cmp)
+
+
+@pytest.mark.parametrize("length", [8193, 33282, 65536])
+@torch.inference_mode()
+def test_decode_c2_query_bands(dg, length):
+    args, cmp = make_decode_case(dg, length, 64, False)
+    lens, slots, ids = args["context_lens"], args["slots"], args["indices"]
+    qr = args["qr"].clone()
+    rows = torch.arange(96)
+    # Check padding on either side of each 32-row cut, including empty inputs.
+    masks = [rows < n for n in (0, 1, 5, 6, 7, 29, 30, 31, 32, 33, 34, 59, 60,
+                                61, 62, 63, 64, 65, 66, 67, 92, 95, 96)]
+    # A zero at the beginning of a band does not imply an empty suffix.
+    masks += [(rows < 7) | (rows == i) for i in (31, 32, 33, 47, 63, 64, 65, 79, 80, 94, 95)]
+    for i, mask in enumerate(masks):
+        valid = mask.npu()
+        cmp["valid_token_mask"] = valid
+        args["context_lens"] = lens.masked_fill(~valid.view(96, 1), 0)
+        args["slots"] = slots.masked_fill(~valid, -1)
+        args["indices"] = rows.int().npu() if i % 2 else ids
+        args["schedule_meta"] = dg.get_paged_mqa_logits_metadata(
+            args["context_lens"], 32, args["indices"])
+        if i % 3 == 0:
+            args["qr"].zero_()
+        else:
+            args["qr"].copy_(qr)
+        check_composition(dg, args, cmp)
 
 
 def check_composition(dg, args, cmp):
