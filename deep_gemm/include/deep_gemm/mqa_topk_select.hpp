@@ -8,6 +8,9 @@ using namespace __cce_simd;
 
 constexpr uint32_t kCapacity = 8192;
 constexpr uint32_t kMaxK = 4096;
+// Keep the three FIX slots, two live block rows and scratch within 216 KiB.
+// The capacity includes all ties for up to 100 Ki tokens at 8 tokens/block.
+constexpr uint32_t kYocoFilterBlocks = 12800;
 constexpr uint32_t kLanes = 128;
 
 // A smaller unsigned key represents a larger BF16 score. The mapping handles
@@ -363,7 +366,7 @@ __simd_vf__ inline void pack_all_blocks(__ubuf__ int32_t* dst, uint32_t valid, u
 template <bool Select, bool NegativePad = false, bool Permuted = false, bool Filtered = false>
 __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
                                  __ubuf__ int32_t* dst, uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
-    // Filtered rows use build_cached_order (at most eight logical pages).
+    // Filtered rows have at most eight logical pages.
     // All priorities fit in the low histogram even when every score ties.
     if constexpr (Select)
         select_positions<Permuted, true, Filtered, Filtered>(keys, positions, count, k, order);
@@ -408,6 +411,14 @@ __aicore__ inline void prepare_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_
         } else {
             build_page_order(order, row_keys, count, warmup);
         }
+#if defined(DG_V6_YOCO_SPLIT)
+        // Top2048 uses the general four-page warmup order. Filter only
+        // after building that order, retaining every tie at the pivot.
+        if (k == 2048 && count <= kYocoFilterBlocks) {
+            pack_row<true, NegativePad, true, true>(row_keys, positions, packed, count, k, order);
+            return;
+        }
+#endif
         pack_row<true, NegativePad, true, Filtered>(row_keys, positions, packed, count, k, order);
     } else if (count > k) {
         pack_row<true>(row_keys, positions, packed, count, k);

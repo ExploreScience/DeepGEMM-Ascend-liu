@@ -74,6 +74,18 @@ __simd_vf__ inline void reset(__ubuf__ RowT* row) {
     asc_duplicate_scalar(threshold, uint16_t(0xffff), asc_create_mask_b16(PAT_ALL));
     asc_storealign_1st(row->threshold, threshold);
     row->count = 0;
+#if defined(DG_V6_YOCO_SPLIT)
+    // A non-leading shard can start anywhere, even beyond 64K. Its
+    // page-order seed is not inserted, so initialize every high half here.
+    if constexpr (std::is_same_v<RowT, DecodeRow>) {
+        vector_uint16_t zero;
+        const auto all = asc_create_mask_b16(PAT_ALL);
+        asc_duplicate_scalar(zero, uint16_t(0), all);
+        #pragma unroll
+        for (uint32_t i = 0; i < RowT::capacity; i += kLanes)
+            asc_storealign(row->upper_indices + i, zero, all);
+    }
+#endif
     if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>)
         row->pending[0] = 0;
     asc_mem_bar(VST_VLD);
@@ -262,10 +274,15 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
             asc_squeeze_and_storeunalign(ld, packed, ls, low, keep[j]);
         }
         asc_squeeze_and_storeunalign_finalize(ld, ls);
+#if defined(DG_V6_YOCO_SPLIT)
+        // KV tiles advance monotonically within each shard and are 512-aligned.
+        if (!LongDecode || relative_base >= 65536u) {
+#else
         // The first three unfiltered tiles initialize the entire upper
         // bank to zero. Compaction preserves zeros until the first 64K
         // boundary. A 512-aligned tile cannot straddle that boundary.
         if (!LongDecode || relative_base < RowT::capacity || relative_base >= 65536u) {
+#endif
             vector_uint16_t high;
             asc_duplicate_scalar(high, uint16_t(relative_base >> 16), all);
             asc_squeeze_and_storeunalign_init();

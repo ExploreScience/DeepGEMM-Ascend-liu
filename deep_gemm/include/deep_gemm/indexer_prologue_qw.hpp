@@ -385,6 +385,12 @@ __aicore__ inline void run(
                                            q, descale_q, full, sequence, nd);
         project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
                                        q, descale_q, tokens, sequence, nd, full);
+#if defined(DG_V6_YOCO_SPLIT)
+    } else if (kCompactTail && (tokens == 135 || tokens == 268 || tokens == 269)) {
+        // Sixteen head pairs per 128-row tile give 32 or 48 Q tasks.
+        project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q,
+                                       tokens, sequence, nd);
+#endif
     } else if (tokens >= 256) {
         project_q_head_groups<kND, 16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
                                                     descale_q, tokens, sequence, nd);
