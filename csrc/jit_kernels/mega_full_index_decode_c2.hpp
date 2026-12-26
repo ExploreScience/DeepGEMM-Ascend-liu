@@ -56,6 +56,11 @@ static void __instantiate() {{
                          : ((short_c1 || prefer_lower_index) ? ", true" : ""));
     if (split_tail)
         code.insert(0, "#define DG_V6_YOCO_SPLIT 1\n");
+    // Short Decode C1 fits every block ID in the output. Use a separate
+    // JIT image so the long-context scheduler retains its original code.
+    if (!prefill && fixed_ratio == 1 && tokens_in == 96 && page == 128 && candidate_block_size == 8 &&
+        max_len <= 4096 && max_len <= block_topk * candidate_block_size)
+        code.insert(0, "#define DG_SHORT_DECODE_C1 1\n");
     // Match the compressor's reduction and VF compilation policy.
     deep_jit::Ascend::CompilerOptions flags{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

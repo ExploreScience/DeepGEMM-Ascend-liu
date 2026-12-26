@@ -87,6 +87,10 @@ def test_prefill_c2_tie_policy_switch(dg, length, ties):
 @pytest.mark.parametrize("length,page,block,width,ties", [
     (65542, 128, 8, 2048, False),
     (65542, 128, 8, 2048, True),
+    (4096, 128, 8, 2048, False),
+    (4095, 128, 8, 512, True),  # Partial last block, all IDs fit.
+    (4096, 128, 8, 504, False),  # Truncated list still needs block scores.
+    (4097, 128, 8, 2048, True),  # First length with page-order tie breaking.
     (513, 64, 16, 512, False),
 ])
 def test_decode_c1_yoco_candidates(dg, length, page, block, width, ties):
@@ -102,9 +106,10 @@ def test_decode_c1_yoco_candidates(dg, length, page, block, width, ties):
     ((0, 4, 9), True),   # Row 32 is empty but the second band has work.
     ((2, 7, 15), False),  # Row 64 is empty but the last band has work.
 ])
-def test_decode_c1_candidate_padding(dg, active, ties):
+@pytest.mark.parametrize("length", [4096, 65542])
+def test_decode_c1_candidate_padding(dg, active, ties, length):
     empty = tuple(i for i in range(96) if i // 6 not in active)
-    check_fixed_index(dg, "decode_c1", 16, 65542, 128, ties, (8, 2048), empty_rows=empty)
+    check_fixed_index(dg, "decode_c1", 16, length, 128, ties, (8, 2048), empty_rows=empty)
 
 
 @pytest.mark.parametrize("batch,length,page,block,width,ties", [

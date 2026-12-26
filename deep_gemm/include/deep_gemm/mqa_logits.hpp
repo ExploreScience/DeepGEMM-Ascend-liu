@@ -9,6 +9,12 @@
 namespace deep_gemm {
 using namespace __cce_simd;
 
+#if defined(DG_SHORT_DECODE_C1)
+constexpr bool kShortDecodeC1 = true;
+#else
+constexpr bool kShortDecodeC1 = false;
+#endif
+
 // Eight M64 tiles share one KV load across 16 queries. With two 2048-key
 // warmup pages Top512 needs no page permutation through 4096 keys.
 constexpr uint32_t kC2BandKeys = 4096u;
@@ -1069,6 +1075,12 @@ __aicore__ inline void mqa_logits_core_impl(
                                 const uint32_t total = scheduler.get_kv_token_end(desc.q_idx + r) - start;
                                 if constexpr (kDecodeCandidates) {
                                     static_assert(kIsPaged && kCandidateBlock && kWideIndices);
+                                    // All block IDs fit. Only the token selector needs scores.
+                                    if constexpr (kShortDecodeC1) {
+                                        mqa_online::consume<true, false, true>(
+                                            rows + local, tmp, line, 0, end - begin, begin);
+                                        continue;
+                                    }
                                     auto* blocks = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset) + local;
 #if defined(DG_V6_YOCO_SPLIT)
                                     if constexpr (kTail) {
@@ -1396,7 +1408,7 @@ __aicore__ inline void mqa_logits_core_impl(
                                 mqa_online::finish<kWideIndices, true, kGlobalIndices>(token_row, tmp, dst, token_order(local), begin);
                             else
                                 mqa_online::finish<kWideIndices, false, kGlobalIndices>(token_row, tmp, dst, nullptr, begin);
-                            if constexpr (kCandidateBlock) {
+                            if constexpr (kCandidateBlock && !kShortDecodeC1) {
                                 const auto count = end > begin ? ceil_div(end - begin, kCandidateBlock) : 0u;
                                 auto* row = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset) + local;
                                 mqa_topk::finish_row<true, true>(row->keys,
@@ -1855,6 +1867,14 @@ __aicore__ inline void run_mqa_candidate_topk(
         if ASCEND_IS_AIV {
             auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
             for (uint32_t i = 2 * block_idx + asc_get_sub_block_id(); i < num_q; i += 2 * kNumCores) {
+                if constexpr (kShortDecodeC1) {
+                    const uint32_t n = min(bounds[i], kv_length);
+                    mqa_topk::finish_row<true>(nullptr, nullptr, packed, blocks + static_cast<uint64_t>(i) * block_topk,
+                                               ceil_div(n, kCandidateBlock), block_topk);
+                    if (!n)
+                        mqa_topk::finish_row(nullptr, nullptr, packed, tokens + static_cast<uint64_t>(i) * 512, 0, 512);
+                    continue;
+                }
                 if (!min(bounds[i], kv_length)) {
                     mqa_topk::finish_row(nullptr, nullptr, packed, tokens + static_cast<uint64_t>(i) * 512, 0, 512);
                     mqa_topk::finish_row<true>(nullptr, nullptr, packed, blocks + static_cast<uint64_t>(i) * block_topk,
