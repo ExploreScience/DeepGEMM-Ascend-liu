@@ -237,6 +237,9 @@ __aicore__ inline void mqa_logits_core_impl(
     // the AIV with one query, leaving its sibling free for two queries.
     constexpr bool kCompactBlocks = kCompact512 && kCandidateBlock != 0;
     constexpr bool kDecodeCandidates = kPagedBlockLimit != 0;
+#if defined(DG_V6_YOCO_SPLIT)
+    constexpr bool kTail = kPagedBlockLimit==16640 && kPageSize==128 && kCandidateBlock==8;
+#endif
     constexpr bool kGroupWeights = kPairOnline || kCompact512 || kDecodeCandidates;
     // Paired Prefill C2 selection uses 16-bit relative offsets through 64K.
     // C2 keeps the same KV buffers, paired key reduction and FIX pipeline for
@@ -1006,6 +1009,19 @@ __aicore__ inline void mqa_logits_core_impl(
                                 if constexpr (kDecodeCandidates) {
                                     static_assert(kIsPaged && kCandidateBlock && kWideIndices);
                                     auto* blocks = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset) + local;
+#if defined(DG_V6_YOCO_SPLIT)
+                                    if constexpr (kTail) {
+                                        const auto qrow=desc.q_idx+r;
+                                        if (scheduler.split(qrow)) {
+                                            if (begin==0) {
+                                                mqa_topk::build_page_order(order,reinterpret_cast<__ubuf__ uint16_t*>(line),total,2);
+                                                if (block_idx%scheduler.v6parts) continue;
+                                            }
+                                            consume_decode_candidates<8,kBlockCapacity,true>(rows+local,tmp,blocks,line,begin,end-begin,total);
+                                            continue;
+                                        }
+                                    }
+#endif
                                     if (total > 4096) {
                                         if (begin == 1024)
                                             mqa_topk::build_page_order(order, rows[local].keys, total, 2);
@@ -1288,6 +1304,33 @@ __aicore__ inline void mqa_logits_core_impl(
                             const auto begin = scheduler.get_kv_token_begin(q_idx);
                             const auto end = scheduler.get_kv_token_end(q_idx);
                             const auto local = (tile / 2) * kNumQTokensPerTile + r;
+#if defined(DG_V6_YOCO_SPLIT)
+                            if constexpr (kTail) {
+                                if (scheduler.split(q_idx)) {
+                                    const uint32_t parts=scheduler.v6parts;
+                                    const uint32_t part=block_idx%parts;
+                                    auto* scratch=scheduler.scratch(q_idx);
+                                    auto* row=reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset)+local;
+                                    mqa_online::pack<true,true,false>(token_row,tmp,&row->order,0);
+                                    asc_sync_notify(PIPE_V,PIPE_MTE3,EVENT_ID7);
+                                    asc_sync_wait(PIPE_V,PIPE_MTE3,EVENT_ID7);
+                                    auto store=[&](__gm__ uint16_t* dest,__ubuf__ uint16_t* src,uint32_t bytes) __aicore__ {
+                                        asc_copy_ub2gm_align(dest,src,1,bytes,asc_store_l2_cache_mode::NOTALLOC_CLEAN,bytes,bytes);
+                                    };
+                                    store(scratch+part*512,token_row->keys,1024);
+                                    store(scratch+2048+part*512,token_row->indices,1024);
+                                    store(scratch+4096+part*512,token_row->upper_indices,1024);
+                                    if (part==0) store(scratch+6144,reinterpret_cast<__ubuf__ uint16_t*>(&row->order),sizeof(mqa_topk::PageOrder));
+                                    const uint32_t n=ceil_div(end,512u);
+                                    const uint32_t lo=part*n/parts*64;
+                                    const uint32_t hi=(part+1)*n/parts*64;
+                                    store(scratch+6656+lo,row->keys+lo,2*(hi-lo));
+                                    asc_sync_notify(PIPE_MTE3,PIPE_V,EVENT_ID7);
+                                    asc_sync_wait(PIPE_MTE3,PIPE_V,EVENT_ID7);
+                                    continue;
+                                }
+                            }
+#endif
                             if (end > begin && end - begin > 4096 && (!kPageOnline || end - begin <= 256u * 2048))
                                 mqa_online::finish<kWideIndices, true, kGlobalIndices>(token_row, tmp, dst, token_order(local), begin);
                             else
@@ -1668,6 +1711,48 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
 
 // Bounded dense rows use one 64-head MAD per pair of queries. Packed
 // prefill also supports token-only output and a per-request KV bound.
+#if defined(DG_V6_YOCO_SPLIT)
+struct alignas(32) V6Bank : mqa_online::Bank<2048> {
+    uint16_t upper_indices[2048];
+};
+template<class S>
+__aicore__ inline void merge_tail(const S& s,__gm__ int32_t* tokens,__gm__ int32_t* blocks,uint32_t k) {
+    if ASCEND_IS_AIV {
+        if (!s.v6parts) return;
+        static constexpr AscendC::SyncAllConfig barrier={PIPE_ALL,PIPE_MTE2};
+        AscendC::SyncAll<true,barrier>();
+        const auto r=s.v6main+block_idx;
+        if (!s.split(r)) return;
+        auto* gm=s.scratch(r);
+        auto* buf=reinterpret_cast<__ubuf__ uint16_t*>(0);
+
+        if (asc_get_sub_block_id()==0) {
+            // Read only valid shard fields and the page order of the full row.
+            auto* bank=reinterpret_cast<__ubuf__ V6Bank*>(0);
+            auto* tmp=reinterpret_cast<__ubuf__ mqa_online::WideScratch*>(32768);
+            auto* ord=reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(24576);
+            auto load=[&](__ubuf__ uint16_t* dst,uint32_t off,uint32_t len) __aicore__ {
+                asc_copy_gm2ub_align(dst,gm+off,1,len,0,0,false,asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,len,len);
+            };
+            load(bank->keys,0,1024*s.v6parts);
+            load(bank->indices,2048,1024*s.v6parts);
+            load(bank->upper_indices,4096,1024*s.v6parts);
+            load(reinterpret_cast<__ubuf__ uint16_t*>(ord),6144,sizeof(mqa_topk::PageOrder));
+            asc_sync_pipe(PIPE_ALL);
+            bank->count=512*s.v6parts;
+            asc_sync_pipe(PIPE_ALL);
+            mqa_online::finish<true,true,false>(bank,tmp,tokens+r*512,ord,0);
+        } else {
+            const uint32_t n=ceil_div(s.get_kv_token_end(r),8u);
+            const uint32_t len=aligned(n,64u)*2;
+            asc_copy_gm2ub_align(buf,gm+6656,1,len,0,0,false,asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,len,len);
+            asc_sync_pipe(PIPE_ALL);
+            mqa_topk::finish_row<true,true>(buf,buf+17408,reinterpret_cast<__ubuf__ int32_t*>(49152),
+                                            blocks+r*k,n,k,reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(73728));
+        }
+    }
+}
+#endif
 // The generic layout keeps its 32-head MAD for paged and projection paths.
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock,
           bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
@@ -1677,7 +1762,11 @@ __aicore__ inline void run_mqa_candidate_topk(
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
     __gm__ uint8_t* q, __gm__ uint8_t* kv, __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
+#if defined(DG_V6_YOCO_SPLIT)
+    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks, __gm__ uint16_t* work=nullptr
+#else
     __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
+#endif
 ) {
     if constexpr (kPageSize != 0) {
         // The whole-row scheduler skips requests with no valid KV.
@@ -1706,8 +1795,13 @@ __aicore__ inline void run_mqa_candidate_topk(
                                       (kCandidateBlock != 0 && kCandidateKV > 16384)>(
                 core_id, num_q, kv_length, bounds, ends_or_table, 32);
         else
+#if defined(DG_V6_YOCO_SPLIT)
+            return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true, kPagedBlockLimit==16640 && kPageSize==128 && kCandidateBlock==8>(
+                core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length,work);
+#else
             return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true>(
                 core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length);
+#endif
     };
     mqa_logits_core_impl<true, 32, 128, 512, mad_m, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
                          true, true, true, !cached && !kCompactBlocks, rows * 32 / mad_m, wide, false, kCandidateBlock,
@@ -1718,6 +1812,10 @@ __aicore__ inline void run_mqa_candidate_topk(
         gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},
         gm_ptr<bfloat16_t>{512, reinterpret_cast<uintptr_t>(tokens)},
         make_scheduler, 512, blocks, block_topk);
+#if defined(DG_V6_YOCO_SPLIT)
+    if constexpr (kPagedBlockLimit==16640 && kPageSize==128 && kCandidateBlock==8)
+        merge_tail(make_scheduler(block_idx),tokens,blocks,block_topk);
+#endif
 }
 
 template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock, uint32_t kCandidateKV = 0,

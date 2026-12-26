@@ -39,7 +39,13 @@ static void launch_decode_c2(
         ? tokens_in > 512 && tokens_in <= 640
         : prefill && fixed_ratio == 1 && compressor.params.kv.batch == 16 &&
           page == 64 && mode == 1 && trig.size(1) == 64 && max_len <= 1024;
-    const auto code = std::format(R"(
+    // Keep whole-row YOCO on its own JIT image. The 32-core prefix replay
+    // uses four shards for the last seven rows and two for twelve or thirteen.
+    const bool split_tail = compact_query && page == 128 && mode == 0 &&
+                            candidate_block_size == 8 && block_topk == 2048 &&
+                            max_len > 16384 && max_len <= 131072 &&
+                            (tokens_in == 135 || tokens_in == 268 || tokens_in == 269);
+    auto code = std::format(R"(
 #include <deep_gemm/{}.hpp>
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::index_prolog::{}<
@@ -48,6 +54,8 @@ static void __instantiate() {{
 )", name, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
     candidate_block_size ? std::format(", {}{}", prefill ? (short_c1 ? "true, " : "false, ") : "", candidate_block_size)
                          : ((short_c1 || prefer_lower_index) ? ", true" : ""));
+    if (split_tail)
+        code.insert(0, "#define DG_V6_YOCO_SPLIT 1\n");
     // Match the compressor's reduction and VF compilation policy.
     deep_jit::Ascend::CompilerOptions flags{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

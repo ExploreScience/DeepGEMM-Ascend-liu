@@ -107,7 +107,11 @@ __global__ __mix__(1, 2) void mega_full_index_prefill_c1_yoco(DecodeC2Args) {
             a.query_rows, a.max_len, a.block_topk, 32, a.table_stride, a.page_stride,
             decode_ptr<uint8_t>(a.q), decode_ptr<uint8_t>(a.cache), decode_ptr<int16_t>(a.q_sf), nullptr,
             decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),
-            decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates));
+            decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates)
+#if defined(DG_V6_YOCO_SPLIT)
+            , decode_ptr<uint16_t>(kv.scratch)
+#endif
+        );
     }
 #endif
 }
