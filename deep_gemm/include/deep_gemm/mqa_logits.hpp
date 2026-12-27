@@ -243,7 +243,8 @@ template <
     bool kRowMajorQSF = false, bool kRowMajorKVSF = false, uint32_t kCandidateKV = 0,
     bool kGlobalIndices = false, bool kPairOnline = false, bool kCompact512 = false, bool kBypassShortRows = false,
     bool kPrefillC2Bands = false, bool kMatchPages = false, uint32_t kPagedBlockLimit = 0,
-    bool kTriple = false, bool kC2Layout = kMatchPages, bool kNarrowDecodeC2 = false, bool kFixedDecodeC1 = false
+    bool kTriple = false, bool kC2Layout = kMatchPages, bool kNarrowDecodeC2 = false, bool kFixedDecodeC1 = false,
+    bool kHistory = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -411,8 +412,9 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(!kNarrowDecodeC2 || (kPageSize == 64 && kPairOnline && !kWideIndices &&
                                       !kC2Layout && !kMatchPages && kTriple));
     constexpr bool kPagePair = (kC2Layout && kPairOnline && !kWideIndices) || kNarrowDecodeC2;
+    using PrefixBank = std::conditional_t<kPrefix64 && !kMatchPages, mqa_online::LogicalRow, mqa_online::PrefixRow>;
     using OnlineRow = std::conditional_t<kDecodeCandidates, mqa_online::DecodeRow,
-        std::conditional_t<kPagePair, mqa_online::PrefixRow, mqa_online::RowFor<kWideIndices, kGlobalIndices>>>;
+        std::conditional_t<kPagePair, PrefixBank, mqa_online::RowFor<kWideIndices, kGlobalIndices>>>;
     using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
     constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(OnlineRow);
     // Include the final partial block, then round the UB row to 256 keys.
@@ -467,6 +469,20 @@ __aicore__ inline void mqa_logits_core_impl(
         } else {
             asc_set_mmad_direction_n();
         }
+        bool wait_cache = false;
+        if constexpr (kHistory) {
+            static_assert(kPrefix64 && kTriple && !kMatchPages);
+            wait_cache = scheduler.max_context_len >= 32768;
+        }
+        const auto finish_first_read = [&]() __aicore__ {
+            if constexpr (kHistory) {
+                if (wait_cache) {
+                    wait_intra_block(PIPE_MTE2, 0, 10);
+                    wait_intra_block(PIPE_MTE2, 1, 10);
+                    wait_cache = false;
+                }
+            }
+        };
         bool keys_pending = false;
         if constexpr (kPrefillC2Bands)
             keys_pending = scheduler.contiguous;
@@ -671,6 +687,9 @@ __aicore__ inline void mqa_logits_core_impl(
                                      asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_MTE1, event_t(kKVEventBase + kv_stage_idx));
+                // Let MTE1 and Cube consume the first historical tile.
+                // All later GM reads must observe Index K on every core.
+                finish_first_read();
                 asc_sync_wait(PIPE_MTE2, PIPE_MTE1, event_t(kKVEventBase + kv_stage_idx));
 
                 asc_sync_wait(PIPE_M, PIPE_MTE1, event_t(kv_stage_idx % kNumL0BStages));
@@ -765,6 +784,7 @@ __aicore__ inline void mqa_logits_core_impl(
             q_stage_idx = (q_stage_idx + 1) % kNumQStages;
         }
 
+        finish_first_read();  // Also consume the fence on an empty core.
         // A band of short rows may have skipped the entire score loop.
         if constexpr (kPrefillC2Bands)
             wait_keys();
@@ -919,8 +939,12 @@ __aicore__ inline void mqa_logits_core_impl(
             weight_queries[i] = 0xffffffffu;
 
         if constexpr (kRing) {
-            set_intra_block(PIPE_V, sub_id, 0);
-            set_intra_block(PIPE_V, sub_id, 2);
+            bool warm = false;
+            if constexpr (kHistory) warm = scheduler.max_context_len >= 32768;
+            if (!warm) {
+                set_intra_block(PIPE_V, sub_id, 0);
+                set_intra_block(PIPE_V, sub_id, 2);
+            }
             if constexpr (kTriple)
                 set_intra_block(PIPE_V, sub_id, 4);
         } else {
@@ -1024,9 +1048,12 @@ __aicore__ inline void mqa_logits_core_impl(
                         continue;
                     }
                 }
+                // Restore both queries with a single page-pair permutation.
+                // Leave the page-ranked selector and wide indices unchanged.
+                constexpr bool swap_pair = kNarrowDecodeC2 || (kPrefix64 && !kMatchPages);
                 for (uint32_t q_token_idx = 0; q_token_idx < desc.num_q_tokens_in_tile;)
                     q_token_idx += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV,
-                                                              kOrderedOnline ? SPLIT_KV : 0u, kNarrowDecodeC2>(
+                                                              kOrderedOnline ? SPLIT_KV : 0u, swap_pair>(
                         ub_accum[slot].ptr(), weight, lines + q_token_idx * SPLIT_KV,
                         q_token_idx, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
                 // FIX can refill this score slot while the selectors read the
@@ -1230,6 +1257,12 @@ __aicore__ inline void mqa_logits_core_impl(
             }
         };
         prefetch_cached_weights();
+        // Keep four independent 512-index rows after the selector scratch.
+        // Next-wave FIX, weight loads and candidate updates never touch them.
+        constexpr bool kSeparateOutput = kHistory;
+        constexpr uint32_t kTopKOutputOffset = aligned(kOnlineScratchOffset + sizeof(OnlineScratch), 256u);
+        static_assert(!kSeparateOutput || (kPrefix64 && kTriple && kTopKOutputOffset + kLocalRows * 2048 <= kUBBudgetBytes));
+        bool has_output = false;
         bool previous_block = false;
         bool drain = false;
         while (!drain) {
@@ -1264,7 +1297,7 @@ __aicore__ inline void mqa_logits_core_impl(
             } else if constexpr (kGroupWeights) {
                 // Fence only when reusing the previous row storage. The final
                 // block already drains MTE3 at the exit handshake.
-                if (kPairOnline && previous_block && !drain) {
+                if (!kSeparateOutput && kPairOnline && previous_block && !drain) {
                     asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
                     asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID7);
                 }
@@ -1374,6 +1407,16 @@ __aicore__ inline void mqa_logits_core_impl(
                 auto* rows = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset);
                 auto* tmp = reinterpret_cast<__ubuf__ OnlineScratch*>(kOnlineScratchOffset);
                 auto* indices = reinterpret_cast<__gm__ int32_t*>(logits.addr);
+                if constexpr (kSeparateOutput) {
+                    // All score credits are already back with FIX. Wait only
+                    // before reusing the previous DMA source. The final
+                    // MTE3 handshake at kernel exit covers the drain pass.
+                    if (has_output && !drain) {
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
+                        asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID7);
+                    }
+                    has_output = true;
+                }
                 for (uint32_t tile = sub_id; tile < num_tiles; tile += 2) {
                     const uint32_t tile_base = tile * kNumQTokensPerTile;
                     const uint32_t m = min(kNumQTokensPerTile, num_q_tokens - tile_base);
@@ -1431,10 +1474,13 @@ __aicore__ inline void mqa_logits_core_impl(
                                     candidates + static_cast<uint64_t>(q_idx) * block_topk, count, block_topk, &row->order);
                             }
                         } else if constexpr (kPairOnline) {
-                            // Reuse this row's dead key storage for DMA. The next
-                            // row has independent keys and can start immediately.
+                            // Other paths continue to pack into the retired key bank.
                             static_assert(sizeof(token_row->keys) >= 512 * sizeof(int32_t));
-                            if constexpr (kPagePair && kMatchPages) {
+                            auto* source = reinterpret_cast<__ubuf__ int32_t*>(token_row->keys);
+                            if constexpr (kSeparateOutput) {
+                                source = reinterpret_cast<__ubuf__ int32_t*>(kTopKOutputOffset) + ((tile / 2) * 2 + r) * 512;
+                                mqa_online::pack<false, false, false, true>(token_row, tmp, nullptr, 0, source);
+                            } else if constexpr (kPagePair && kMatchPages) {
                                 if (scheduler.get_kv_token_end(q_idx) > 4096)
                                     mqa_online::pack<false, true, false, true>(token_row, tmp, token_order((tile / 2) * 2 + r));
                                 else
@@ -1445,7 +1491,19 @@ __aicore__ inline void mqa_logits_core_impl(
                             asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
                             asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
                             constexpr uint32_t bytes = 512 * sizeof(int32_t);
-                            asc_copy_ub2gm_align(dst, reinterpret_cast<__ubuf__ int32_t*>(token_row->keys),
+                            if constexpr (kSeparateOutput) {
+                                // A valid adjacent pair uses one 4 KiB store. Wait for
+                                // each pack before publishing its contiguous pair.
+                                // Keep odd tails, holes and padded strides on row DMA.
+                                if (m == 2 && scheduler.get_kv_token_end(q_base + tile_base) &&
+                                    scheduler.get_kv_token_end(q_base + tile_base + 1) && logits.stride_outer == 512) {
+                                    if (r)
+                                        asc_copy_ub2gm_align(dst - 512, source - 512, 1, 2 * bytes,
+                                            asc_store_l2_cache_mode::NOTALLOC_CLEAN, 2 * bytes, 2 * bytes);
+                                    continue;
+                                }
+                            }
+                            asc_copy_ub2gm_align(dst, source,
                                                  1, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
                         } else {
                             mqa_online::finish<kWideIndices>(token_row, tmp, dst);

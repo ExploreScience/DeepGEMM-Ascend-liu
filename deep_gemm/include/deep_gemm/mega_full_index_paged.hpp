@@ -11,6 +11,62 @@ __aicore__ inline __gm__ T* decode_ptr(uintptr_t address) {
     return reinterpret_cast<__gm__ T*>(address);
 }
 
+// Rotate the 16-wave walk to start inside the local 128-row Q/W tile.
+// Wave w visits lane (origin + 2*w) mod 32. For cores 0..15 the
+// implied origins are the 16 even lanes, and for cores 16..31 they
+// are the 16 odd lanes. Thus each of the 512 bands is visited once.
+__aicore__ inline uint32_t first_history_band(uint32_t core) {
+    return core * 16 + (core >> 4);
+}
+
+// The first eight 64-token pages may be non-contiguous or shared. Test
+// every destination, not just the slots belonging to this request.
+// Each vector lane owns one half of the 2048 input slots.
+__simd_vf__ inline void check_history_pages(__ubuf__ uint32_t* hit_ptr,
+                                            __ubuf__ uint32_t* slots,
+                                            __ubuf__ uint32_t* pages) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t hit, one, base[8];
+    asc_duplicate_scalar(hit, 0u);
+    asc_duplicate_scalar(one, 1u);
+    #pragma unroll
+    for (uint32_t p = 0; p < 8; ++p)
+        asc_duplicate_scalar(base[p], pages[p] * 64u);
+    for (uint32_t i = 0; i < 1024; i += 64) {
+        vector_uint32_t dest;
+        asc_loadalign(dest, slots + i);
+        #pragma unroll
+        for (uint32_t p = 0; p < 8; ++p) {
+            vector_uint32_t offset;
+            vector_bool match;
+            asc_sub(offset, dest, base[p], all);
+            asc_lt_scalar(match, offset, 64u, all);
+            asc_select(hit, one, hit, match);
+        }
+    }
+    asc_reduce_max(hit, hit, all);
+    asc_storealign_1st(hit_ptr, hit);
+}
+
+// Q/W for this path uses at most 196 KiB of UB. Run the alias check
+// before its first score wait, overlapping the first Q projection.
+__aicore__ inline bool begin_history_check(const DecodeC2Args& a) {
+    const uint32_t row = first_history_band(block_idx) * 8;
+    if (a.kv.out_rows != 2048 || a.pages > (1u << 25) || a.page_stride < 64u * 68u ||
+        decode_ptr<uint32_t>(a.lengths)[row] < 512)
+        return false;
+    auto* slots = reinterpret_cast<__ubuf__ uint32_t*>(208 * 1024);
+    auto* pages = slots + 1024;
+    auto* hit = pages + 8;
+    asc_copy_gm2ub_align(slots, decode_ptr<uint32_t>(a.kv.slots) + get_subblockid() * 1024, 4096);
+    asc_copy_gm2ub_align(pages, decode_ptr<uint32_t>(a.table) + uint64_t(row) * a.table_stride, 32);
+    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID6);
+    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID6);
+    check_history_pages(hit, slots, pages);
+    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID6);
+    return true;
+}
+
 template <uint32_t Tag>
 __aicore__ inline void decode_rows_ready() {
     if DG_IS_AIV {
@@ -27,11 +83,21 @@ __aicore__ inline void decode_rows_ready() {
 // A contiguous 128-query range makes the last core process the longest
 // causal rows. Distribute 32-query bands round-robin while still
 // splitting at request boundaries inside each band.
-template <uint32_t Page, uint32_t Queries, bool C2 = false, bool Online = false>
+template <uint32_t Page, uint32_t Queries, bool C2 = false, bool Online = false, bool FineBands = false>
 struct CompactPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32, true> {
     using Base = PagedMQALogitsScheduler<Queries, 512, Page, 32, true>;
 
     bool contiguous;
+    uint32_t first_band = 0;
+
+    // A long causal prefix has many full KV tiles and a small, uneven
+    // tail. Interleave one L0A group per core so the tails balance across
+    // waves. The group itself still reuses each paged L1/L0B load for
+    // four M64 GEMMs and never crosses a request boundary.
+    __aicore__ bool fine_bands() const {
+        static_assert(!FineBands || (Online && Page == 64 && Queries == 8));
+        return FineBands && this->max_context_len >= 32768;
+    }
 
     __aicore__ CompactPrefillScheduler(uint32_t core, const DecodeC2Args& a)
         : Base(core, 4096, decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.requests),
@@ -41,12 +107,14 @@ struct CompactPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32,
         contiguous = C2 && Page == 64 && Queries == 16 && a.kv.batch == 16 && a.max_len <= 1024;
         if (contiguous)
             return;
-        this->q_token_idx = core * 32;
-        this->end_q_token_idx = this->q_token_idx + 32;
+        const uint32_t rows = fine_bands() ? 8u : 32u;
+        first_band = first_history_band(core);
+        this->q_token_idx = fine_bands() ? first_band * 8 : core * rows;
+        this->end_q_token_idx = this->q_token_idx + rows;
     }
 
     __aicore__ bool next_q_block(uint32_t& block, uint32_t& base, uint32_t& splits) {
-        while (this->q_token_idx < 4096) {
+        while (fine_bands() || this->q_token_idx < 4096) {
             while (Base::next_q_block(block, base, splits)) {
                 if (!Online && this->request.context_len <= 512)
                     continue;
@@ -54,6 +122,17 @@ struct CompactPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32,
             }
             if (contiguous)
                 return false;
+            // Wrap at wave 16. A band is exhausted only after all
+            // request fragments inside it have been processed.
+            if (fine_bands()) {
+                const uint32_t band = (this->end_q_token_idx - 1) / 8;
+                const uint32_t next = (((band + 32) & 480u) | ((band + 2) & 31u));
+                if (next == first_band)
+                    return false;
+                this->q_token_idx = next * 8;
+                this->end_q_token_idx = this->q_token_idx + 8;
+                continue;
+            }
             // Stagger four waves of 32 bands. With 128-token pages an
             // eight-band step visits all four quarters of a causal prefix.
             const uint32_t band = (this->end_q_token_idx - 1) / 32;
@@ -80,6 +159,17 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
             this->q_token_idx = first;
             this->end_q_token_idx = first + 64;
             second = first ^ 960u;
+        } else if constexpr (Page == 128) {
+            // The eight-tile Compact C2 path is capped at 3072 keys.
+            // Mirror the two 64-row bands of a single causal request so
+            // each core handles both short and long rows. Keep full
+            // 16-query groups and their absolute output offsets intact.
+            if (a.kv.batch == 1 && a.max_len >= 2048) {
+                const uint32_t first = core * 64;
+                this->q_token_idx = first;
+                this->end_q_token_idx = first + 64;
+                second = 4096 - 64 - first;
+            }
         }
     }
 
@@ -98,7 +188,7 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
 // SIMT compression lowers the mixed kernel UB ceiling to 224 KiB. Online
 // selection and fixed-512 compact selection both fit a 64-row MAD.
 template <uint32_t Page, uint32_t Mode, bool DecodeC2, uint32_t T = 96, bool Compact64 = false,
-          bool FullRate = false, bool PrefillC2 = false, bool PreferLowerIndex = false>
+          bool FullRate = false, bool PrefillC2 = false, bool PreferLowerIndex = false, bool Overlap = false>
 __aicore__ inline void decode_select(const DecodeC2Args& a) {
     auto* lengths = decode_ptr<uint32_t>(a.lengths);
     auto* table = decode_ptr<uint32_t>(a.table);
@@ -137,7 +227,8 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                 }
             }
         } else {
-            auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
+            // K scratch has retired. The third FIX slot is still ours.
+            auto* packed = reinterpret_cast<__ubuf__ int32_t*>(Overlap && a.max_len >= 32768 && a.max_len <= 65536 ? 128 * 1024 : 0);
             for (uint32_t row = 2 * block_idx + asc_get_sub_block_id(); row < T; row += 64) {
                 const uint32_t length = min(a.max_len, lengths[row]);
                 if (Mode == 4 || !length)
@@ -159,9 +250,8 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                 (T == 4096 && Compact64 && !FullRate && online && PrefillC2 && Page == 64 && !decltype(wide)::value);
             const auto make_scheduler = [&](uint32_t core) __aicore__ {
                 if constexpr (online && PrefillC2 && Page == 64 && !decltype(wide)::value) {
-                    // Every core visits all four quarters of a causal prefix.
                     // Online selection must also emit rows shorter than TopK.
-                    return CompactPrefillScheduler<Page, capacity, false, true>(core, a);
+                    return CompactPrefillScheduler<Page, capacity, false, true, PreferLowerIndex>(core, a);
                 } else if constexpr (bypass) {
                     static_assert(T == 4096);
                     return CompactPrefillScheduler<Page, capacity, !FullRate>(core, a);
@@ -197,7 +287,7 @@ __aicore__ inline void decode_select(const DecodeC2Args& a) {
                                  true, true, true, online, tiles, decltype(wide)::value, false, 0, true, false,
                                  0, false, online, fixed512, bypass,
                                  fixed512 && !FullRate && Page == 64 && tiles == 8, PrefillC2 && !PreferLowerIndex, 0,
-                                 triple_scores, PrefillC2, narrow_decode>(
+                                 triple_scores, PrefillC2, narrow_decode, false, Overlap && !decltype(wide)::value>(
                 {64, a.q}, {64, a.cache}, decode_ptr<int16_t>(a.q_sf),
                 decode_ptr<int16_t>(a.cache + Page * 64), {32, a.w}, {512, a.tokens}, make_scheduler, 512);
         };
@@ -261,6 +351,12 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
     }
     using Pos = std::conditional_t<Pos64, int64_t, int32_t>;
     const auto& kv = a.kv;
+    constexpr bool may_overlap = kEarlyQ && kOnlineQ && PreferLowerIndex;
+    const bool long_prefix = may_overlap && a.max_len >= 32768 && a.max_len <= 65536;
+    // Both AIVs must approve. An empty first row, irregular metadata,
+    // or a collision in either half forces the first DMA behind K.
+    bool checking_history = false;
+    bool read_only = false;
     using Store = qw_sparse::StoreSparseWeightsAt<176 * 1024>;
     if constexpr (Compact64 && (Mode == 1 || kOnlineQ) && Dr == 64) {
         const auto project_k = [&]() __aicore__ {
@@ -278,12 +374,33 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
                 decode_ptr<uint8_t>(a.q_sf), decode_ptr<bfloat16_t>(a.w), T, a.scale);
         };
         if constexpr (kEarlyQ) {
+            if constexpr (may_overlap) {
+                if DG_IS_AIV {
+                    if (long_prefix)
+                        checking_history = begin_history_check(a);
+                }
+            }
             project_qw();
             // Q/W drains L1 and L0A/B events and queues the W release
             // waits on FIX. K may fetch its inputs while W is stored.
             // AIV still drains the W buffers before K reuses its scratch.
             if constexpr (kOnlineQ) {
-                if DG_IS_AIV { asc_sync_pipe(PIPE_ALL); }
+                if DG_IS_AIV {
+                    asc_sync_pipe(PIPE_ALL);
+                    // The single K tile per core starts at 128 KiB.
+                    // FIX may fill scores 0 and 1 while K uses upper UB.
+                    // Score 2 stays unavailable until K and padding retire.
+                    if (long_prefix) {
+                        set_intra_block(PIPE_MTE2, get_subblockid(), 0);
+                        set_intra_block(PIPE_MTE2, get_subblockid(), 2);
+                    }
+                    if (checking_history) {
+                        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID6);
+                        read_only = *reinterpret_cast<__ubuf__ uint32_t*>(208 * 1024 + 4096 + 32) == 0;
+                    }
+                    if (read_only)
+                        set_intra_block(PIPE_MTE2, get_subblockid(), 11);
+                }
             } else {
                 asc_sync_pipe(PIPE_ALL);
             }
@@ -334,14 +451,17 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             decode_rows_ready<10>();
         }
     } else if constexpr (kEarlyQ && kOnlineQ) {
-        // Index K has drained its L0/L1 events. Both AIV signals follow
-        // the all-core cache fence, and cover the final K FIX as well.
-        // Gate GM reads only; let MQA scheduling run ahead of the fence.
+        // Flag 11 gates the first Q group and first KV tile. On a hit
+        // both Q halves are local and the pages cannot be overwritten.
+        // Flag 10 still gates every subsequent read on all cores.
         if DG_IS_AIC {
-            wait_intra_block(PIPE_MTE2, 0, 10);
-            wait_intra_block(PIPE_MTE2, 1, 10);
+            const uint32_t gate = long_prefix ? 11u : 10u;
+            wait_intra_block(PIPE_MTE2, 0, gate);
+            wait_intra_block(PIPE_MTE2, 1, gate);
         } else {
             decode_rows_ready<10>();
+            if (long_prefix && !read_only)
+                set_intra_block(PIPE_MTE2, get_subblockid(), 11);
         }
     } else {
         decode_rows_ready<10>();
@@ -396,7 +516,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             decode_ptr<bfloat16_t>(a.w), decode_ptr<uint32_t>(a.lengths), decode_ptr<uint32_t>(a.table),
             decode_ptr<uint32_t>(a.requests), decode_ptr<int32_t>(a.tokens), decode_ptr<int32_t>(a.candidates));
     } else {
-        decode_select<Page, Mode, /*DecodeC2=*/false, T, Compact64, FullRate, PrefillC2, PreferLowerIndex>(a);
+        decode_select<Page, Mode, /*DecodeC2=*/false, T, Compact64, FullRate, PrefillC2, PreferLowerIndex, may_overlap>(a);
     }
 }
 

@@ -52,6 +52,7 @@ __simd_vf__ inline void append_tile(__ubuf__ bfloat16_t* src, __ubuf__ uint16_t*
 
 // Find the first cumulative bin reaching rank (1-based), and the number of
 // entries in preceding bins. Counts fit in uint16_t because a bank holds 8192.
+template <bool Parallel = false>
 __simd_callee__ inline void find_digit(vector_uint16_t& digit, vector_uint16_t& preceding,
                                       vector_uint16_t lo, vector_uint16_t hi,
                                       vector_uint16_t rank) {
@@ -70,6 +71,16 @@ __simd_callee__ inline void find_digit(vector_uint16_t& digit, vector_uint16_t& 
     asc_reduce_min(digit, lane, all);
     asc_duplicate(digit, digit, all);
     asc_duplicate_scalar(zero, uint16_t(0), all);
+    if constexpr (Parallel) {
+        // The greatest cumulative count strictly below rank is exactly
+        // the number of items before the selected bin, including bin 0.
+        asc_select(lower, zero, lo, hit_lo);
+        asc_select(upper, zero, hi, hit_hi);
+        asc_max(half, lower, upper, all);
+        asc_reduce_max(preceding, half, all);
+        asc_duplicate(preceding, preceding, all);
+        return;
+    }
     asc_duplicate_scalar(lane_mask, uint16_t(127), all);
     asc_add_scalar(lane, digit, uint16_t(0xffff), all);
     asc_and(lane, lane, lane_mask, all);
@@ -165,7 +176,7 @@ __simd_callee__ inline uint32_t filter_positions(__ubuf__ uint16_t* src, __ubuf_
     return status[0] / sizeof(uint16_t);
 }
 
-template <bool Filtered>
+template <bool Filtered, bool Parallel = false>
 __simd_callee__ inline void find_pivot(__ubuf__ uint16_t* src, uint32_t count, uint32_t k,
                                       vector_uint16_t& pivot, vector_uint16_t& equal_quota) {
     const auto all = asc_create_mask_b16(PAT_ALL);
@@ -174,26 +185,33 @@ __simd_callee__ inline void find_pivot(__ubuf__ uint16_t* src, uint32_t count, u
     asc_duplicate_scalar(rank, uint16_t(k), all);
     asc_duplicate_scalar(prefix, uint8_t(0), asc_create_mask_b8(PAT_ALL));
     histogram<true, Filtered>(src, count, prefix, lo, hi);
-    find_digit(upper, preceding, lo, hi, rank);
+    find_digit<Parallel>(upper, preceding, lo, hi, rank);
     asc_sub(rank, rank, preceding, all);
     asc_deintlv(prefix, unused, reinterpret_cast<vector_uint8_t&>(upper),
                 reinterpret_cast<vector_uint8_t&>(upper));
     histogram<false, Filtered>(src, count, prefix, lo, hi);
-    find_digit(lower, preceding, lo, hi, rank);
+    find_digit<Parallel>(lower, preceding, lo, hi, rank);
     asc_sub(equal_quota, rank, preceding, all);
     asc_shiftleft_scalar(pivot, upper, int16_t(8), all);
     asc_or(pivot, pivot, lower, all);
 }
 
-template <bool Permuted = false, bool Blocks = false, bool Filtered = false, bool ShortOrder = false>
+template <bool Permuted = false, bool Blocks = false, bool Filtered = false, bool ShortOrder = false,
+          bool Logical = false>
 __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ uint16_t* positions,
                                              uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr,
-                                             __ubuf__ uint16_t* lows = nullptr, __ubuf__ uint16_t* highs = nullptr) {
+                                             __ubuf__ uint16_t* lows = nullptr, __ubuf__ uint16_t* highs = nullptr,
+                                             __ubuf__ uint16_t* cutoff = nullptr) {
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t lo, hi, preceding, equal_quota, pivot, one, zero;
     asc_duplicate_scalar(one, uint16_t(1), all);
     asc_duplicate_scalar(zero, uint16_t(0), all);
-    find_pivot<Filtered>(src, count, k, pivot, equal_quota);
+    find_pivot<Filtered || Logical, Logical>(src, count, k, pivot, equal_quota);
+    if constexpr (Logical) {
+        static_assert(!Permuted && !Filtered);
+        if (cutoff)
+            asc_storealign_1st(cutoff, pivot);
+    }
 
     if constexpr (Filtered) {
         static_assert(Blocks && Permuted);

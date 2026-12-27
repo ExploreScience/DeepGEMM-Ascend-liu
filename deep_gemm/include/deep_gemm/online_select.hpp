@@ -26,6 +26,10 @@ struct alignas(32) PrefixRow : Bank<2048> {
     uint32_t pending[8];
 };
 
+// Prefill C2 with logical tie order has no page rank or high halves.
+struct LogicalRow : PrefixRow {};
+static_assert(sizeof(LogicalRow) == sizeof(PrefixRow));
+
 struct alignas(32) Scratch {
     uint16_t positions[k], keys[k], indices[k];
     uint32_t squeezed_bytes[8];
@@ -86,7 +90,8 @@ __simd_vf__ inline void reset(__ubuf__ RowT* row) {
             asc_storealign(row->upper_indices + i, zero, all);
     }
 #endif
-    if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>)
+    if constexpr (std::is_same_v<RowT, LogicalRow> || std::is_same_v<RowT, PrefixRow> ||
+                  std::is_same_v<RowT, DecodeRow>)
         row->pending[0] = 0;
     asc_mem_bar(VST_VLD);
 }
@@ -97,6 +102,30 @@ template <bool Wide, bool MatchPages = false, bool ShortOrder = false, class Row
 __simd_callee__ inline void compact(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp, uint32_t count,
                                       __ubuf__ mqa_topk::PageOrder* order = nullptr) {
     const auto all = asc_create_mask_b16(PAT_ALL);
+    if constexpr (!MatchPages && std::is_same_v<RowT, LogicalRow>) {
+        // The pivot is the exact worst retained key. Later logical
+        // indices lose all equal-score ties, including flat rows.
+        static_assert(!Wide && k == 4 * kLanes);
+        mqa_topk::select_positions<false, false, false, false, true>(
+            row->keys, tmp->positions, count, k, nullptr, nullptr, nullptr, row->threshold);
+        // Gather every source before overwriting the head of the same bank.
+        vector_uint16_t keys[4], indices[4];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            vector_uint16_t pos;
+            asc_loadalign(pos, tmp->positions + i * kLanes);
+            asc_gather(keys[i], row->keys, pos, all);
+            asc_gather(indices[i], row->indices, pos, all);
+        }
+        asc_mem_bar(VLD_VST);
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            asc_storealign(row->keys + i * kLanes, keys[i], all);
+            asc_storealign(row->indices + i * kLanes, indices[i], all);
+        }
+        asc_mem_bar(VST_VLD);
+        return;
+    }
     if constexpr (MatchPages) {
         __ubuf__ uint16_t* highs = nullptr;
         if constexpr (Wide)
@@ -215,7 +244,8 @@ __simd_callee__ inline void consume_row(__ubuf__ RowT* row, __ubuf__ ScratchFor<
         }
     }
     uint32_t kept = row->count;
-    if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>) {
+    if constexpr (std::is_same_v<RowT, LogicalRow> || std::is_same_v<RowT, PrefixRow> ||
+                  std::is_same_v<RowT, DecodeRow>) {
         asc_mem_bar(VST_LD);
         kept += row->pending[0] / sizeof(uint16_t);
     }
@@ -466,8 +496,8 @@ __simd_vf__ inline void consume(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* t
 // A paged tile starts at logical key base for both queries. Each has its
 // own causal length and threshold. Reuse scratch only after the first row
 // has consumed it. A zero count skips the inactive row of an odd tail.
-template <bool Wide, uint32_t ScratchOffset, uint32_t OrderOffset = 0, bool MatchPages = true>
-__simd_vf__ inline void consume_pair(__ubuf__ std::conditional_t<OrderOffset != 0, PrefixRow, RowFor<Wide>>* rows, __ubuf__ bfloat16_t* lines,
+template <bool Wide, uint32_t ScratchOffset, uint32_t OrderOffset = 0, bool MatchPages = true, class RowT>
+__simd_vf__ inline void consume_pair(__ubuf__ RowT* rows, __ubuf__ bfloat16_t* lines,
                                     uint32_t counts, uint32_t base) {
     auto* tmp = reinterpret_cast<__ubuf__ ScratchFor<Wide>*>(ScratchOffset);
     #pragma unroll 1
@@ -496,10 +526,12 @@ __simd_vf__ inline void consume_pair(__ubuf__ std::conditional_t<OrderOffset != 
 
 template <bool Wide, bool MatchPages = false, bool Global = false, bool Final = false, class RowT>
 __simd_vf__ inline void pack(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
-                            __ubuf__ mqa_topk::PageOrder* order = nullptr, uint32_t start = 0) {
+                            __ubuf__ mqa_topk::PageOrder* order = nullptr, uint32_t start = 0,
+                            __ubuf__ int32_t* output = nullptr) {
     static_assert(!Final || !Global);
     uint32_t valid = row->count;
-    if constexpr (std::is_same_v<RowT, PrefixRow> || std::is_same_v<RowT, DecodeRow>) {
+    if constexpr (std::is_same_v<RowT, LogicalRow> || std::is_same_v<RowT, PrefixRow> ||
+                  std::is_same_v<RowT, DecodeRow>) {
         asc_mem_bar(VST_LD);
         valid += row->pending[0] / sizeof(uint16_t);
     }
@@ -511,12 +543,13 @@ __simd_vf__ inline void pack(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
             static_assert(!Wide);
             mqa_topk::select_positions<true, false, false, true>(row->keys, tmp->positions, valid, k, order, row->indices);
         } else if constexpr (Final) {
-            mqa_topk::select_positions(row->keys, tmp->positions, valid, k);
+            mqa_topk::select_positions<false, false, false, false, std::is_same_v<RowT, LogicalRow>>(
+                row->keys, tmp->positions, valid, k);
         } else
             compact<Wide, MatchPages>(row, tmp, valid, order);
         valid = k;
     }
-    auto* out = Final ? reinterpret_cast<__ubuf__ int32_t*>(row->keys) : tmp->packed;
+    auto* out = Final ? (output ? output : reinterpret_cast<__ubuf__ int32_t*>(row->keys)) : tmp->packed;
     const auto all = asc_create_mask_b16(PAT_ALL);
     const auto wide = asc_create_mask_b32(PAT_ALL);
     vector_uint16_t zero, low_fill, high_fill;
