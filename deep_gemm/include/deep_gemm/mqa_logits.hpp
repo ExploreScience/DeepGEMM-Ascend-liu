@@ -93,14 +93,40 @@ __simd_callee__ inline void vf_mqa_logits_store_bf16(
     asc_storealign(dst, src, asc_create_mask_b16(PAT_ALL));
 }
 
+// A whole-row prefix starts at KV zero. During the first compaction the
+// 2048 bank positions are the logical KV indices, so no index load is needed.
+// Later tiles append only entries strictly better than the previous cutoff.
+template <uint32_t ScratchOffset, bool Initial>
+__simd_vf__ inline void vf_prepare_logical_pair(__ubuf__ mqa_online::LogicalRow* rows) {
+    constexpr uint32_t capacity = mqa_online::LogicalRow::capacity;
+    auto* tmp = reinterpret_cast<__ubuf__ mqa_online::Scratch*>(ScratchOffset);
+    if constexpr (Initial)
+        asc_mem_bar(VST_VLD);
+    else
+        asc_mem_bar(VST_LD);
+    #pragma unroll 2
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto* row = rows + i;
+        uint32_t n = capacity;
+        if constexpr (!Initial)
+            n = row->count + row->pending[0] / sizeof(uint16_t);
+        if (n > capacity - 512) {
+            mqa_online::compact<false, false, false, Initial>(row, tmp, n);
+            n = mqa_online::k;
+        }
+        row->count = n;
+    }
+}
+
 template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries,
-          uint32_t kKeyStride = 0, bool kPairPageSwap = false>
+          uint32_t kKeyStride = 0, bool kPairPageSwap = false, bool kFilter = false>
 __simd_vf__ inline void vf_mqa_logits_reduce(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights,
     __ubuf__ bfloat16_t* line,
     uint32_t q_token_idx, uint32_t q_idx,
-    uint32_t reversed_pairs
+    uint32_t reversed_pairs, __ubuf__ mqa_online::LogicalRow* rows = nullptr, uint32_t base = 0
 ) {
+    static_assert(!kFilter || (kPairPageSwap && kNumElems == 512 && kNumHeads == 32));
     constexpr uint32_t kNumElemsPerVecReg = asc_get_vf_len() / sizeof(bfloat16_t);
     constexpr uint32_t kNumVecRegs = kNumElems / kNumElemsPerVecReg;
     static_assert(kNumElems % kNumElemsPerVecReg == 0 and kNumVecRegs >= 1 and kNumVecRegs <= 4);
@@ -120,7 +146,7 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
     auto weight_ptr_1 = weight_ptr_0 + aligned(kNumHeads, kLogitsAlignElems);
     auto score_ptr_0 = score + qh0 * kNumElems;
     auto score_ptr_1 = score + qh1 * kNumElems;
-    #pragma unroll 2
+    #pragma unroll (kFilter ? 1 : 2)
     for (uint32_t h = 0; h < kNumHeads; ++ h) {
         vector_bfloat16_t w0, w1;
         asc_loadalign_brc_postupdate(w0, weight_ptr_0, 1);
@@ -138,6 +164,7 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
         }
     }
 
+    vector_uint16_t keys[kFilter ? 2 : 1][kFilter ? 4 : 1];
     vector_uint16_t key_flip, key_zero;
     if constexpr (kKeyStride) {
         asc_duplicate_scalar(key_flip, uint16_t(0x7fff), mask);
@@ -160,8 +187,11 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
                 vector_uint16_t key;
                 asc_select(ordered, swapped[i], sum[vec_idx][i], swap_mask);
                 mqa_online::make_key(key, reinterpret_cast<vector_uint16_t&>(ordered), key_flip, key_zero);
-                asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(line) + i * kKeyStride + vec_idx * kNumElemsPerVecReg,
-                               key, mask);
+                if constexpr (kFilter)
+                    keys[i][vec_idx] = key;
+                else
+                    asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(line) + i * kKeyStride + vec_idx * kNumElemsPerVecReg,
+                                   key, mask);
             }
         } else if constexpr (kKeyStride) {
             #pragma unroll
@@ -190,6 +220,38 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
             for (uint32_t query_idx = 0; query_idx < kNumQueries; ++ query_idx)
                 vf_mqa_logits_store_bf16<kPageSize>(
                     line + query_idx * SPLIT_KV, sum[vec_idx][query_idx], reversed_pairs, vec_idx);
+        }
+    }
+    if constexpr (kFilter) {
+        // Equal keys lose to earlier logical positions. Apply the same
+        // mask to both streams, then read the byte count on the next visit.
+        #pragma unroll
+        for (uint32_t i = 0; i < 2; ++i) {
+            auto* row = rows + i;
+            const uint32_t kept = row->count;
+            vector_uint16_t threshold;
+            asc_loadalign_brc(threshold, row->threshold);
+            vector_bool live[4];
+            auto* kd = row->keys + kept;
+            auto* id = row->indices + kept;
+            vector_store_unalign ks, is;
+            asc_squeeze_and_storeunalign_init();
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                vector_uint16_t packed;
+                asc_lt(live[j], keys[i][j], threshold, mask);
+                asc_squeeze_and_storeunalign(kd, packed, ks, keys[i][j], live[j]);
+            }
+            asc_squeeze_and_storeunalign_finalize(kd, ks);
+            asc_squeeze_and_storeunalign_init();
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+                vector_uint16_t index, packed;
+                asc_arange(reinterpret_cast<vector_int16_t&>(index), int16_t(base + j * 128));
+                asc_squeeze_and_storeunalign(id, packed, is, index, live[j]);
+            }
+            asc_squeeze_and_storeunalign_finalize(id, is);
+            asc_storealign_squeeze_status(row->pending);
         }
     }
     if constexpr (kKeyStride)
@@ -301,6 +363,8 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kNumQTokensPerBlock = kNumQHTilesPerBlock * MAD_M / kNumHeads;
 
     // One score tile covers MAD_M query/head rows.
+    constexpr bool kCompactC2Page128 =
+        kCompact512 && kC2Layout && kPageSize == 128 && kNumQHTilesPerBlock == 8;
     constexpr uint32_t kNumQTokensPerTile = MAD_M / kNumHeads;
     constexpr uint32_t kSFPairs = kHeadDim / MX_SF_DIVISOR;
     static_assert(kNumCDStages == 2 or kNumCDStages == 4, "MQA logits currently supports 2 or 4 CD stages");
@@ -640,8 +704,11 @@ __aicore__ inline void mqa_logits_core_impl(
                     // Three-row groups stream KV on two cores per request. Smaller
                     // groups share a request across more cores and benefit from L2 reuse.
                     const bool reuse_candidates = kDecodeCandidates && (!kFixedDecodeC1 || num_q_tokens_in_block < 3);
-                    const asc_load_l2_cache_mode kv_load_hint = kPrefillC2Bands || kPairOnline || reuse_candidates ||
-                                                                   scheduler.has_multiple_q_blocks()
+                    // The whole-row scheduler reports just one query group at a time.
+                    // Compact C2 reuses prefix pages across groups and cores.
+                    const asc_load_l2_cache_mode kv_load_hint =
+                        kPrefillC2Bands || kCompactC2Page128 || kPairOnline || reuse_candidates ||
+                        scheduler.has_multiple_q_blocks()
                         ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
                     if constexpr (kIsPaged and kUseAscendKVLayout) {
@@ -968,6 +1035,8 @@ __aicore__ inline void mqa_logits_core_impl(
             uint32_t q_idx, num_q_tokens_in_tile, weight_idx, kv_idx, actual_kv, issued_n, local_tile;
         };
         TileInfo tile_desc[kNumScoreStages];
+        // Each vector subcore handles two of the four query pairs.
+        uint32_t common_end[2];
         uint32_t score_reversed_pairs[kNumScoreStages];
 
         const auto consume_score_tiles = [&]() __aicore__ {
@@ -1001,6 +1070,26 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            }
+            // A whole-row history block starts at KV zero. Both rows must
+            // cover the seed bank AND the following full tile. Otherwise keep
+            // the regular producer for the entire pair, including short tails.
+            bool fused_pair = false;
+            if constexpr (kHistory) {
+                static_assert(kPrefix64 && kTriple && !kMatchPages && kNumScoreStages == 1);
+                const auto& desc = tile_desc[0];
+                static_assert(kPageSize == 64 && kNumHeads == 32 && kNumQTokensPerTile == 2 && SPLIT_KV == 512);
+                constexpr uint32_t seed = OnlineRow::capacity;
+                const uint32_t end = max(seed + 512u, desc.kv_idx + 512u);
+                fused_pair = desc.actual_kv == 512 && common_end[desc.local_tile] >= end;
+                // The previous squeeze is independent of the incoming FIX slot.
+                if (fused_pair && desc.kv_idx >= seed) {
+                    auto* pair = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset) + 2 * desc.local_tile;
+                    if (desc.kv_idx == seed)
+                        vf_prepare_logical_pair<kOnlineScratchOffset, true>(pair);
+                    else
+                        vf_prepare_logical_pair<kOnlineScratchOffset, false>(pair);
+                }
             }
             if constexpr (kRing)
                 wait_intra_block(PIPE_V, sub_id, 2u * (kTriple ? consumed : (consumed & 1u)));
@@ -1045,6 +1134,22 @@ __aicore__ inline void mqa_logits_core_impl(
                             r += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV, kRowCapacity>(
                                 ub_accum[slot].ptr(), weight, rows + r * kRowCapacity,
                                 r, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
+                        continue;
+                    }
+                }
+                if constexpr (kHistory) {
+                    if (fused_pair) {
+                        auto* pair = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset) + 2 * desc.local_tile;
+                        constexpr uint32_t stride = sizeof(OnlineRow) / sizeof(uint16_t);
+                        if (desc.kv_idx < OnlineRow::capacity) {
+                            auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(pair->keys + desc.kv_idx);
+                            vf_mqa_logits_reduce<64, 512, 32, 512, 2, stride, true>(
+                                ub_accum[slot].ptr(), weight, dst, 0, 0, reversed_pairs);
+                        } else {
+                            vf_mqa_logits_reduce<64, 512, 32, 512, 2, stride, true, true>(
+                                ub_accum[slot].ptr(), weight, nullptr, 0, 0, reversed_pairs, pair, desc.kv_idx);
+                        }
+                        set_intra_block(PIPE_V, sub_id, 2u * slot);
                         continue;
                     }
                 }
@@ -1332,6 +1437,17 @@ __aicore__ inline void mqa_logits_core_impl(
                 auto* rows = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset);
                 for (uint32_t tile = sub_id; tile < num_tiles; tile += 2) {
                     const uint32_t m = min(kNumQTokensPerTile, num_q_tokens - tile * kNumQTokensPerTile);
+                    if constexpr (kHistory) {
+                        const auto first = q_base + tile * kNumQTokensPerTile;
+                        const auto end0 = scheduler.get_kv_token_end(first);
+                        const auto end1 = m == 2 ? scheduler.get_kv_token_end(first + 1) : 0u;
+                        common_end[tile / 2] = min(end0, end1);
+                        // A full seed replaces all score keys. The first
+                        // compaction publishes count and threshold, then the
+                        // fifth tile replaces pending before it can be read.
+                        if (common_end[tile / 2] >= OnlineRow::capacity + 512u)
+                            continue;
+                    }
                     for (uint32_t r = 0; r < m; ++r)
                         mqa_online::reset<kWideIndices>(rows + (tile / 2) * kNumQTokensPerTile + r);
                 }
@@ -1579,7 +1695,9 @@ __aicore__ inline void mqa_logits_core_impl(
                                     auto* order = reinterpret_cast<__ubuf__ mqa_topk::PageOrder*>(ub_logits.ptr());
                                     mqa_topk::prepare_row<false, true, true>(row, positions, out, count, 512, order);
                                 } else if (count > 512)
-                                    mqa_topk::pack_row<true>(row, positions, out, count, 512);
+                                    mqa_topk::pack_row<true, false, false, false,
+                                        kC2Layout && kPageSize == 128 && kNumQHTilesPerBlock == 8>(
+                                        row, positions, out, count, 512);
                                 else
                                     mqa_topk::pack_row<false>(row, positions, out, count, 512);
                                 // Adjacent winners share one 4 KiB transfer. A lone

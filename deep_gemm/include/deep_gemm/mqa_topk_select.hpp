@@ -197,12 +197,15 @@ __simd_callee__ inline void find_pivot(__ubuf__ uint16_t* src, uint32_t count, u
 }
 
 template <bool Permuted = false, bool Blocks = false, bool Filtered = false, bool ShortOrder = false,
-          bool Logical = false>
+          bool Logical = false, bool FinalIndex = false>
 __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ uint16_t* positions,
                                              uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr,
                                              __ubuf__ uint16_t* lows = nullptr, __ubuf__ uint16_t* highs = nullptr,
                                              __ubuf__ uint16_t* cutoff = nullptr) {
     const auto all = asc_create_mask_b16(PAT_ALL);
+    // Logical rows here fit in signed 16 bits. During a compaction we
+    // need positions to gather scores. The last pass only needs KV indices.
+    static_assert(!FinalIndex || (Logical && !Permuted && !Filtered));
     vector_uint16_t lo, hi, preceding, equal_quota, pivot, one, zero;
     asc_duplicate_scalar(one, uint16_t(1), all);
     asc_duplicate_scalar(zero, uint16_t(0), all);
@@ -230,7 +233,8 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
     vector_store_unalign state;
     auto* out = positions;
     vector_uint16_t position, equal_seen = zero;
-    asc_arange(reinterpret_cast<vector_int16_t&>(position), int16_t(0));
+    if constexpr (!Logical)
+        asc_arange(reinterpret_cast<vector_int16_t&>(position), int16_t(0));
     asc_squeeze_and_storeunalign_init();
     uint32_t remaining = count;
     #pragma unroll 1
@@ -259,12 +263,28 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
         }
         asc_unsqueeze(scan, equal);
         vadd(scan, scan, one, equal, MODE_MERGING);
-        asc_add(scan, scan, equal_seen, all);
-        asc_ge(take_equal, equal_quota, scan, equal);
+        if constexpr (Logical) {
+            // Subtract the local tie count from the remaining quota. Use
+            // signed comparisons so a tie run spanning vectors cannot wrap
+            // around and admit additional entries. Both counts fit in int16.
+            vector_uint16_t local;
+            asc_duplicate_highest(local, scan, all);
+            asc_ge(take_equal, reinterpret_cast<vector_int16_t&>(equal_quota),
+                   reinterpret_cast<vector_int16_t&>(scan), equal);
+            asc_sub(equal_quota, equal_quota, local, all);
+        } else {
+            asc_add(scan, scan, equal_seen, all);
+            asc_ge(take_equal, equal_quota, scan, equal);
+            asc_duplicate_highest(equal_seen, scan, all);
+        }
         asc_or(selected, better, take_equal, active);
+        if constexpr (FinalIndex) {
+            asc_loadalign(position, lows + off);
+        } else if constexpr (Logical)
+            asc_arange(reinterpret_cast<vector_int16_t&>(position), int16_t(off));
         asc_squeeze_and_storeunalign(out, packed, state, position, selected);
-        asc_duplicate_highest(equal_seen, scan, all);
-        asc_add_scalar(position, position, uint16_t(kLanes), all);
+        if constexpr (!Logical)
+            asc_add_scalar(position, position, uint16_t(kLanes), all);
     }
     asc_squeeze_and_storeunalign_finalize(out, state);
     asc_mem_bar(VST_VLD);
@@ -381,19 +401,19 @@ __simd_vf__ inline void pack_all_blocks(__ubuf__ int32_t* dst, uint32_t valid, u
     }
 }
 
-template <bool Select, bool NegativePad = false, bool Permuted = false, bool Filtered = false>
+template <bool Select, bool NegativePad = false, bool Permuted = false, bool Filtered = false, bool Logical = false>
 __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
                                  __ubuf__ int32_t* dst, uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
     // Filtered rows have at most eight logical pages.
     // All priorities fit in the low histogram even when every score ties.
     if constexpr (Select)
-        select_positions<Permuted, true, Filtered, Filtered>(keys, positions, count, k, order);
+        select_positions<Permuted, true, Filtered, Filtered, Logical>(keys, positions, count, k, order);
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t zero;
     asc_duplicate_scalar(zero, uint16_t(0), all);
     uint32_t valid = count;
     uint32_t remaining = k;
-    #pragma unroll 1
+    #pragma unroll (Logical ? 4 : 1)
     for (uint32_t off = 0; off < k; off += kLanes) {
         vector_uint16_t pos, high, first, second;
         if constexpr (Select) {

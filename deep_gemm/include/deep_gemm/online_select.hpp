@@ -98,10 +98,12 @@ __simd_vf__ inline void reset(__ubuf__ RowT* row) {
 
 // select_positions returns exactly k positions, including the quota of scores
 // equal to the boundary. Their worst key is the safe cutoff for later tiles.
-template <bool Wide, bool MatchPages = false, bool ShortOrder = false, class RowT>
+template <bool Wide, bool MatchPages = false, bool ShortOrder = false,
+          bool Initial = false, class RowT>
 __simd_callee__ inline void compact(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp, uint32_t count,
                                       __ubuf__ mqa_topk::PageOrder* order = nullptr) {
     const auto all = asc_create_mask_b16(PAT_ALL);
+    static_assert(!Initial || (!Wide && !MatchPages && std::is_same_v<RowT, LogicalRow>));
     if constexpr (!MatchPages && std::is_same_v<RowT, LogicalRow>) {
         // The pivot is the exact worst retained key. Later logical
         // indices lose all equal-score ties, including flat rows.
@@ -115,7 +117,10 @@ __simd_callee__ inline void compact(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide
             vector_uint16_t pos;
             asc_loadalign(pos, tmp->positions + i * kLanes);
             asc_gather(keys[i], row->keys, pos, all);
-            asc_gather(indices[i], row->indices, pos, all);
+            if constexpr (Initial)
+                indices[i] = pos;
+            else
+                asc_gather(indices[i], row->indices, pos, all);
         }
         asc_mem_bar(VLD_VST);
         #pragma unroll
@@ -542,8 +547,11 @@ __simd_vf__ inline void pack(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
         if constexpr (Final && MatchPages) {
             static_assert(!Wide);
             mqa_topk::select_positions<true, false, false, true>(row->keys, tmp->positions, valid, k, order, row->indices);
+        } else if constexpr (Final && std::is_same_v<RowT, LogicalRow>) {
+            mqa_topk::select_positions<false, false, false, false, true, true>(
+                row->keys, tmp->positions, valid, k, nullptr, row->indices);
         } else if constexpr (Final) {
-            mqa_topk::select_positions<false, false, false, false, std::is_same_v<RowT, LogicalRow>>(
+            mqa_topk::select_positions<>(
                 row->keys, tmp->positions, valid, k);
         } else
             compact<Wide, MatchPages>(row, tmp, valid, order);
@@ -554,6 +562,21 @@ __simd_vf__ inline void pack(__ubuf__ RowT* row, __ubuf__ ScratchFor<Wide>* tmp,
     const auto wide = asc_create_mask_b32(PAT_ALL);
     vector_uint16_t zero, low_fill, high_fill;
     asc_duplicate_scalar(zero, uint16_t(0), all);
+    // For a full selection the squeeze already emitted 512 logical IDs.
+    // Widen the IDs without a second gather or padding masks.
+    if constexpr (Final && !MatchPages && std::is_same_v<RowT, LogicalRow>) {
+        if (select) {
+            #pragma unroll
+            for (uint32_t off = 0; off < k; off += kLanes) {
+                vector_uint16_t low, first, second;
+                asc_loadalign(low, tmp->positions + off);
+                asc_intlv(first, second, low, zero);
+                asc_storealign(out + off, reinterpret_cast<vector_int32_t&>(first), wide);
+                asc_storealign(out + off + kLanes / 2, reinterpret_cast<vector_int32_t&>(second), wide);
+            }
+            return;
+        }
+    }
     // For absolute indices, pre-bias padding so the same 32-bit addition
     // yields UINT32_MAX (-1) even when the row begins above 64K.
     const uint32_t pad = Global ? 0xffffffffu - start : 0x7fffffffu;

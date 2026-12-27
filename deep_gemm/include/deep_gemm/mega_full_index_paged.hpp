@@ -165,7 +165,11 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
             // each core handles both short and long rows. Keep full
             // 16-query groups and their absolute output offsets intact.
             if (a.kv.batch == 1 && a.max_len >= 2048) {
-                const uint32_t first = core * 64;
+                // Alternate short and long KV sweeps on adjacent cores for
+                // every mirrored pair. Core zero starts low, so its second
+                // band cannot collide with the zero end-of-work sentinel.
+                const uint32_t low = core * 64;
+                const uint32_t first = (core & 1u) ? 4032 - low : low;
                 this->q_token_idx = first;
                 this->end_q_token_idx = first + 64;
                 second = 4096 - 64 - first;
