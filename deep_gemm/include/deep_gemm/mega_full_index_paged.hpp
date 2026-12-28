@@ -155,7 +155,10 @@ struct BalancedPrefillScheduler : PagedMQALogitsScheduler<Queries, 512, Page, 32
                nullptr, decode_ptr<uint32_t>(a.table), a.table_stride, a.page_stride, a.max_len),
           second(0) {
         if (a.max_len <= 1024) {
-            const uint32_t first = (core / 8) * 1024 + (core & 7u) * 64;
+            // Interleave opposite ends of the causal range across adjacent cores.
+            // Even cores start low, including the core whose low band is zero.
+            const uint32_t low = (core / 8) * 1024 + (core & 7u) * 64;
+            const uint32_t first = Page == 128 && (core & 1u) ? (low ^ 960u) : low;
             this->q_token_idx = first;
             this->end_q_token_idx = first + 64;
             second = first ^ 960u;

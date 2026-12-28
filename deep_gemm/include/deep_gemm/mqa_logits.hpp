@@ -365,6 +365,10 @@ __aicore__ inline void mqa_logits_core_impl(
     // One score tile covers MAD_M query/head rows.
     constexpr bool kCompactC2Page128 =
         kCompact512 && kC2Layout && kPageSize == 128 && kNumQHTilesPerBlock == 8;
+    // Whole-row Prefill C2 on 64-token pages uses four query tiles for
+    // contexts above 4096. Logical ties allow a parallel radix selection.
+    constexpr bool kCompactC2Large =
+        kCompact512 && kC2Layout && !kMatchPages && kPageSize == 64 && kNumQHTilesPerBlock == 4;
     constexpr uint32_t kNumQTokensPerTile = MAD_M / kNumHeads;
     constexpr uint32_t kSFPairs = kHeadDim / MX_SF_DIVISOR;
     static_assert(kNumCDStages == 2 or kNumCDStages == 4, "MQA logits currently supports 2 or 4 CD stages");
@@ -386,7 +390,7 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr l0b_ptr<qk_dtype_t> l0b(SPLIT_KV, kHeadDim);
     // Two FP4 512 x 128 operands fit in L0B. Let MTE1 fill the next
     // split while Cube still consumes the previous operand.
-    constexpr bool kDoubleBufferKV = kPrefix64 || kDecodeCandidates || kCompactBlocks || kPrefillC2Bands || kBoundedDense || (kIsPaged && kUseAscendKVLayout) ||
+    constexpr bool kDoubleBufferKV = kCompactC2Page128 || kPrefix64 || kDecodeCandidates || kCompactBlocks || kPrefillC2Bands || kBoundedDense || (kIsPaged && kUseAscendKVLayout) ||
                                      (!kIsFP4 && SPLIT_KV == 256);
     constexpr uint32_t kNumL0BStages = kDoubleBufferKV && l0b.offset(2) <= L0BSizeBytes ? 2 : 1;
 
@@ -707,7 +711,7 @@ __aicore__ inline void mqa_logits_core_impl(
                     // The whole-row scheduler reports just one query group at a time.
                     // Compact C2 reuses prefix pages across groups and cores.
                     const asc_load_l2_cache_mode kv_load_hint =
-                        kPrefillC2Bands || kCompactC2Page128 || kPairOnline || reuse_candidates ||
+                        kPrefillC2Bands || kCompactC2Page128 || kCompactC2Large || kPairOnline || reuse_candidates ||
                         scheduler.has_multiple_q_blocks()
                         ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
@@ -1079,17 +1083,8 @@ __aicore__ inline void mqa_logits_core_impl(
                 static_assert(kPrefix64 && kTriple && !kMatchPages && kNumScoreStages == 1);
                 const auto& desc = tile_desc[0];
                 static_assert(kPageSize == 64 && kNumHeads == 32 && kNumQTokensPerTile == 2 && SPLIT_KV == 512);
-                constexpr uint32_t seed = OnlineRow::capacity;
-                const uint32_t end = max(seed + 512u, desc.kv_idx + 512u);
+                const uint32_t end = max(OnlineRow::capacity + 512u, desc.kv_idx + 512u);
                 fused_pair = desc.actual_kv == 512 && common_end[desc.local_tile] >= end;
-                // The previous squeeze is independent of the incoming FIX slot.
-                if (fused_pair && desc.kv_idx >= seed) {
-                    auto* pair = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset) + 2 * desc.local_tile;
-                    if (desc.kv_idx == seed)
-                        vf_prepare_logical_pair<kOnlineScratchOffset, true>(pair);
-                    else
-                        vf_prepare_logical_pair<kOnlineScratchOffset, false>(pair);
-                }
             }
             if constexpr (kRing)
                 wait_intra_block(PIPE_V, sub_id, 2u * (kTriple ? consumed : (consumed & 1u)));
@@ -1149,7 +1144,16 @@ __aicore__ inline void mqa_logits_core_impl(
                             vf_mqa_logits_reduce<64, 512, 32, 512, 2, stride, true, true>(
                                 ub_accum[slot].ptr(), weight, nullptr, 0, 0, reversed_pairs, pair, desc.kv_idx);
                         }
+                        // Return this score slot to FIX before compacting the candidate bank.
+                        // A complete seed guarantees another full tile. For later tiles
+                        // consume pending here only if the next visit is also fused.
+                        // Otherwise the tail or final selector still owns that count.
                         set_intra_block(PIPE_V, sub_id, 2u * slot);
+                        if (desc.kv_idx == OnlineRow::capacity - 512u)
+                            vf_prepare_logical_pair<kOnlineScratchOffset, true>(pair);
+                        else if (desc.kv_idx >= OnlineRow::capacity &&
+                                 common_end[desc.local_tile] >= desc.kv_idx + 1024u)
+                            vf_prepare_logical_pair<kOnlineScratchOffset, false>(pair);
                         continue;
                     }
                 }
@@ -1696,7 +1700,7 @@ __aicore__ inline void mqa_logits_core_impl(
                                     mqa_topk::prepare_row<false, true, true>(row, positions, out, count, 512, order);
                                 } else if (count > 512)
                                     mqa_topk::pack_row<true, false, false, false,
-                                        kC2Layout && kPageSize == 128 && kNumQHTilesPerBlock == 8>(
+                                        kCompactC2Page128 || kCompactC2Large>(
                                         row, positions, out, count, 512);
                                 else
                                     mqa_topk::pack_row<false>(row, positions, out, count, 512);
