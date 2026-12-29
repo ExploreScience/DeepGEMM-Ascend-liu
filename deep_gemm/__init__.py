@@ -73,6 +73,10 @@ from ._C import (
     # Mega mHC
     mega_mhc,
     # Attention kernels
+    index_prolog,
+    index_prolog_mqa_logits_topk,
+    index_prolog_paged_mqa_logits_topk,
+    index_qw_sparse_mqa_topk,
     fp8_fp4_mqa_logits,
     get_paged_mqa_logits_metadata,
     fp8_fp4_paged_mqa_logits,
@@ -138,6 +142,45 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
     if is_first and not dry_run:
         metadata._paged_sparse_mqa_state = (config, False)
     return logits
+
+
+def get_index_qw_paged_sparse_mqa_metadata(context_lens, block_table, indices, page_kv,
+                                           sparse_kv_block_indices, qk_dtype, sparse_block_kv):
+    """Prepare the private QW schedule including valid lengths and split-row ownership.
+
+    The inputs follow get_paged_sparse_mqa_logits_metadata. The two metadata
+    formats have independent FIRST/REUSE snapshots and are not interchangeable.
+    """
+    metadata = _C._get_index_qw_paged_sparse_mqa_metadata(
+        context_lens, block_table, indices, page_kv, sparse_kv_block_indices, qk_dtype, sparse_block_kv)
+    config = (sparse_kv_block_indices.shape[0], sparse_kv_block_indices.shape[1],
+              sparse_block_kv, page_kv, get_num_sms(), qk_dtype)
+    metadata._index_qw_paged_sparse_state = (config, True)
+    return metadata
+
+
+def index_qw_paged_sparse_mqa_topk(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                   kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv, topk,
+                                   *, softmax_scale, sorted_index=True):
+    """Project Q/W and select compact paged MXFP4 positions on dav-3510.
+
+    FIRST caches KV on the fused metadata object. REUSE reads that snapshot.
+    Prepare a fresh schedule when KV contents or sparse indices change.
+    """
+    state = getattr(metadata, '_index_qw_paged_sparse_state', None)
+    if state is None:
+        raise TypeError('metadata must come from get_index_qw_paged_sparse_mqa_metadata')
+    config, is_first = state
+    expected = (qr.size(0), num_max_sparse_blocks, sparse_block_kv, kv_cache.shape[1], get_num_sms(), torch.int8)
+    if config != expected:
+        raise RuntimeError('metadata does not match the fused paged sparse QW configuration')
+    dry_run = _C.get_dry_run()
+    result = _C._index_qw_paged_sparse_mqa_topk(
+        x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, kv_cache, metadata, is_first,
+        num_max_sparse_blocks, sparse_block_kv, topk, softmax_scale, sorted_index)
+    if is_first and not dry_run:
+        metadata._index_qw_paged_sparse_state = (config, False)
+    return result
 
 from .mega import (
     SymmBuffer,
