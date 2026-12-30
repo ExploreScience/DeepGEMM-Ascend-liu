@@ -77,7 +77,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
     uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
     uint32_t candidate_block_size, bool prefer_lower_index,
-    const torch::Tensor* dense_k, const torch::Tensor* dense_sf) {
+    const torch::Tensor* dense_k, const torch::Tensor* dense_sf, bool nonpaged_mqa = false) {
     DJ_HOST_ASSERT(!prefer_lower_index || (Prefill && Ratio == 2));
     DJ_HOST_ASSERT(Ratio == 1 || (!kv_hidden && !candidate_blocks && !candidate_block_size));
     const auto& source = kv_hidden ? *kv_hidden : x;
@@ -153,7 +153,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
         block_table, max_context_len, indices, topk, schedule_meta, false, true, candidate_blocks, candidate_block_size,
-        &cmp, Ratio, prefer_lower_index, dense_k, dense_sf);
+        &cmp, Ratio, prefer_lower_index, dense_k, dense_sf, nonpaged_mqa);
     return {result.first, cmp.output};
 }
 
@@ -181,6 +181,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
         candidate_blocks, candidate_block_size, prefer_lower_index, nullptr, nullptr);
 }
 
+template <bool NonPagedMQA>
 static std::pair<torch::Tensor, torch::Tensor> full_index_dense(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
@@ -202,7 +203,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_dense(
         wkv, wgate, state_cache, cmp_norm_weight, start_pos, cmp_cos_sin_cache, cmp_kv_cache,
         state_block_table, cu_seqlens, cu_compressed_seqlens, norm_eps, softmax_scale, eps, is_neox,
         context_lens, block_table, max_context_len, indices, topk, schedule_meta, kv_hidden,
-        candidate_blocks, candidate_block_size, prefer_lower_index, &dense_k, &dense_sf);
+        candidate_blocks, candidate_block_size, prefer_lower_index, &dense_k, &dense_sf, NonPagedMQA);
 }
 
 static void register_decode_c2(pybind11::module_& m) {
@@ -250,21 +251,27 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
     bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
     bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);
     bind("mega_full_index_prefill_c2", &full_index_fixed<true, 2>);
-    m.def("mega_full_index_prefill_c2_dense", &full_index_dense,
-          "Experimental aligned 4096-row C2 producer. indices are cumulative compressed offsets. "
-          "Both dense buffers must contain the history, with reserved suffixes and disjoint storage.",
-          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
-          py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
-          py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
-          py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate") = py::none(),
-          py::arg("state_cache") = py::none(), py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(),
-          py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(),
-          py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
-          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
-          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
-          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
-          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
-          py::arg("prefer_lower_index") = true, py::arg("dense_k"), py::arg("dense_sf"));
+    // Both producers materialize continuous K and scale. Only the MQA read path differs.
+    auto bind_shared = [&](const char* name, auto fn, const char* doc) {
+        m.def(name, fn, doc,
+              py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
+              py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
+              py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
+              py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate") = py::none(),
+              py::arg("state_cache") = py::none(), py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(),
+              py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(),
+              py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+              py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+              py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+              py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+              py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+              py::arg("prefer_lower_index") = true, py::arg("dense_k"), py::arg("dense_sf"));
+    };
+    bind_shared("mega_full_index_prefill_c2_dense", &full_index_dense<false>,
+                "Paged MQA with shared K output. Provide disjoint dense_k and dense_sf output buffers.");
+    bind_shared("mega_full_index_prefill_c2_nonpaged", &full_index_dense<true>,
+                "Continuous MQA with shared K output. Use cumulative compressed offsets in indices. "
+                "Provide disjoint dense_k and dense_sf output buffers for all requests.");
 }
 
 } // namespace deep_gemm::index_prolog
