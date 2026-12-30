@@ -666,7 +666,13 @@ __aicore__ inline void mqa_logits_core_impl(
                 wait_keys();
             asc_sync_wait(PIPE_MTE1, PIPE_M, q_ready_event_idx);
             for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
-                if constexpr (kPairOnline || kDecodeCandidates) {
+                constexpr bool dense_input =
+#if defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
+                    kHistory;
+#else
+                    false;
+#endif
+                if constexpr (!dense_input && (kPairOnline || kDecodeCandidates)) {
                     // Warm the next page-table cache line without touching padding.
                     constexpr uint32_t lead = kNarrowDecodeC2 ? 8u : 4u;
                     if (kv_split_idx + lead < num_kv_splits) {
@@ -687,7 +693,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 if constexpr (kTriple) {
                     if (actual_kv < score_pitch) {
                         const uint32_t last = (actual_kv - 1) / kPageSize;
-                        if (!(last & 1u) ||
+                        if (dense_input || !(last & 1u) ||
                             scheduler.get_physical_page(kv_token_base, kv_split_idx, last - 1) <=
                             scheduler.get_physical_page(kv_token_base, kv_split_idx, last))
                             issued_n = aligned(actual_kv, 16u);
@@ -701,6 +707,21 @@ __aicore__ inline void mqa_logits_core_impl(
                 } else {
                     fill_mn_tail_block(l1kv[kv_stage_idx], actual_kv, issued_n);
                 }
+#if defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
+                if constexpr (dense_input) {
+                    static_assert(kDirectPageSF && kHeadDim == 128);
+                    const auto& aux = get_replicated_args<index_prolog::DenseC2Args>();
+                    const uint64_t off = uint64_t(scheduler.indices[q_base]) + kv_idx;
+                    const gm_ptr<qk_dtype_t, Major::K> data_plane(64, aux.dense_k + off * 64);
+                    const gm_ptr<int16_t, Major::K> scale_plane(kSFPairs, aux.dense_sf + off * 4);
+                    if (off + actual_kv <= aux.capacity) {
+                        copy_gm_to_l1(l1kv[kv_stage_idx], data_plane, actual_kv, kHeadDim,
+                                      asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        copy_gm_to_l1_mx(l1_sf_kv[kv_stage_idx], scale_plane, actual_kv, kSFPairs,
+                                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    }
+                } else
+#endif
                 if constexpr (kIsPaged) {
                     // Adjacent Decode cores reuse the same paged KV across a six-row request.
                     // C2 bands reuse the same physical pages even though the scheduler
@@ -1466,7 +1487,11 @@ __aicore__ inline void mqa_logits_core_impl(
                     kv_idx = scheduler.get_kv_token_offset(kv_token_base, kv_split_idx);
                     actual_kv = scheduler.get_num_kv_block_tokens(kv_token_base, kv_split_idx);
                     issued_n = aligned(actual_kv, kNumVecElems);
+#if defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
+                    if constexpr (kIsPaged && !kHistory) {
+#else
                     if constexpr (kIsPaged) {
+#endif
                         const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
                         for (uint32_t compact_page = 0; compact_page + 1 < num_pages; compact_page += 2)
                             reversed_pairs |= static_cast<uint32_t>(scheduler.get_physical_page(kv_token_base, kv_split_idx, compact_page) >

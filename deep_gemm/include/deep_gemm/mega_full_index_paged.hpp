@@ -383,8 +383,15 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
         if constexpr (kEarlyQ) {
             if constexpr (may_overlap) {
                 if DG_IS_AIV {
+#if defined(DG_G6_DENSE)
+                    // A complete input chunk emits at most 2048 new rows. If the
+                    // first query sees more than 2560, its first 512 are historical.
+                    // An inline history loader must wait for all writers instead.
+                    read_only = long_prefix && decode_ptr<uint32_t>(a.lengths)[first_history_band(block_idx) * 8] > 2560;
+#else
                     if (long_prefix)
                         checking_history = begin_history_check(a);
+#endif
                 }
             }
             project_qw();

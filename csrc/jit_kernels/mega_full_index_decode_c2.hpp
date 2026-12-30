@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/layout/mega_full_index_decode_c2.hpp>
+#include <deep_gemm/layout/mega_full_index_dense_c2.hpp>
 #include "../apis/mega_compressor.hpp"
 #include "../apis/indexer_prologue_qw.hpp"
 #include "index_prolog_plan.hpp"
@@ -15,10 +15,15 @@ static void launch_decode_c2(
     const torch::Tensor& tokens, Plan schedule, bool nz, bool neox, uint32_t page, uint32_t mode,
     float scale, double eps, uint32_t max_len, uint32_t fixed_ratio, uint32_t tokens_in,
     const std::optional<torch::Tensor>& candidates, uint32_t candidate_block_size, uint32_t block_topk,
-    bool prefer_lower_index) {
+    bool prefer_lower_index, const torch::Tensor* dense_k, const torch::Tensor* dense_sf) {
     const bool compact_query = fixed_ratio == 1 && compressor.params.kv.out_rows == 4096 && tokens_in < 4096;
     const bool prefill = tokens_in == 4096 || compact_query;
-    const auto name = !fixed_ratio ? "mega_full_index_decode_c2" :
+    if (dense_k)
+        DJ_HOST_ASSERT(dense_sf && prefill && tokens_in == 4096 && fixed_ratio == 2 &&
+                       page == 64 && mode == 2 && trig.size(1) == 64 &&
+                       prefer_lower_index && !candidate_block_size && max_len <= 65536u);
+    const auto name = dense_k ? "mega_full_index_prefill_c2_dense" :
+                      !fixed_ratio ? "mega_full_index_decode_c2" :
                       compact_query ? "mega_full_index_prefill_c1_yoco" :
                       !prefill ? "mega_full_index_decode_c1" :
                       fixed_ratio == 1 ? "mega_full_index_prefill_c1" : "mega_full_index_prefill_c2";
@@ -91,6 +96,11 @@ static void __instantiate() {{
         .scale = scale, .eps_hi = hi, .eps_lo = static_cast<float>(eps - hi),
         .candidates = candidates ? addr(*candidates) : 0, .block_topk = block_topk, .query_rows = tokens_in};
     // Mixed SIMT/VF has a 224 KiB ceiling, including compiler-reserved storage.
+    if (dense_k) {
+        const DenseC2Args dense{args, addr(*dense_k), addr(*dense_sf), uint32_t(dense_k->size(0))};
+        launch_replicated(kernel, {.stream = compressor.stream, .num_blocks = 32, .num_ubuf_bytes = 208 * 1024}, dense);
+        return;
+    }
     launch_replicated(kernel, {.stream = compressor.stream, .num_blocks = 32, .num_ubuf_bytes = 208 * 1024}, args);
 }
 

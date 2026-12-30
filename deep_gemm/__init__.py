@@ -83,6 +83,7 @@ from ._C import (
     mega_full_index_decode_c1,
     mega_full_index_prefill_c1,
     mega_full_index_prefill_c2,
+    mega_full_index_prefill_c2_dense,
     index_qw_sparse_mqa_topk,
     fp8_fp4_mqa_logits,
     fp8_fp4_mqa_logits_topk,

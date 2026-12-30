@@ -1,0 +1,15 @@
+#pragma once
+
+#include <deep_gemm/layout/mega_full_index_decode_c2.hpp>
+
+namespace deep_gemm::index_prolog {
+
+// Separate argument record and JIT entry. The paged operator keeps its ABI.
+struct DenseC2Args {
+    DecodeC2Args base;
+    uintptr_t dense_k, dense_sf;
+    uint32_t capacity;
+};
+static_assert(sizeof(DenseC2Args) <= 512);
+
+} // namespace deep_gemm::index_prolog

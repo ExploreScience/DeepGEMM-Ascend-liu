@@ -281,6 +281,36 @@ __aicore__ inline void project_and_store(
                 asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
                 asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
                 asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+#if defined(DG_G6_DENSE)
+                // The new rows own disjoint suffixes. Their logical positions
+                // are compressed already. Physical cache slots are unrelated.
+                bool dense_run = false;
+                uint64_t dense_first = 0;
+                if constexpr (PrefillC2 && PackTile && Rows == 64) {
+                    const auto& aux = get_replicated_args<index_prolog::DenseC2Args>();
+                    auto* starts = reinterpret_cast<__gm__ uint32_t*>(aux.base.requests);
+                    auto* values = reinterpret_cast<__gm__ uint8_t*>(aux.dense_k);
+                    auto* factors = reinterpret_cast<__gm__ uint8_t*>(aux.dense_sf);
+                    dense_first = uint64_t(starts[first * 2]) + uint64_t(pos.ptr()[0]);
+                    dense_run = linear && starts[first * 2] == starts[2 * (stop - 1)] &&
+                                dense_first + live <= aux.capacity;
+                    if (dense_run) {
+                        asc_copy_ub2gm_align(values + 64 * dense_first, data.ptr(), 1, live * 64,
+                                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                    } else {
+                        // A request boundary or a scattered physical page can split the tile.
+                        for (uint32_t j = 0; j < live; ++j) {
+                            const uint64_t dst = uint64_t(starts[2 * (first + j)]) + uint64_t(pos.ptr()[j]);
+                            if (dst < aux.capacity && uint32_t(local.ptr()[j]) < max_slot) {
+                                asc_copy_ub2gm_align(values + 64 * dst, data.ptr() + j * 64, 1, 64,
+                                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                                asc_copy_ub2gm_align(factors + 4 * dst, scales.ptr() + j * 32, 1, 4,
+                                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                            }
+                        }
+                    }
+                }
+#endif
                 // Cheap probe: are this tile's slots one consecutive run inside one page?
                 // Exits on the first mismatch, so scattered tiles pay ~2 scalar reads.
                 const uint32_t first_dest = uint32_t(local.ptr()[0]);
@@ -332,6 +362,17 @@ __aicore__ inline void project_and_store(
                                 packed_scale.ptr()[i] = scales.ptr<uint32_t>()[i * 8];
                             asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID1);
                             asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID1);
+#if defined(DG_G6_DENSE)
+                            if constexpr (PrefillC2 && PackTile && Rows == 64) {
+                                if (dense_run) {
+                                    const auto& aux = get_replicated_args<index_prolog::DenseC2Args>();
+                                    auto* factors = reinterpret_cast<__gm__ uint8_t*>(aux.dense_sf);
+                                    asc_copy_ub2gm_align(factors + 4 * dense_first,
+                                                         reinterpret_cast<__ubuf__ uint8_t*>(packed_scale.ptr()),
+                                                         1, live * 4, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                                }
+                            }
+#endif
                             asc_copy_ub2gm_align(page + 64ull * page_size + 4ull * first_offset,
                                                  reinterpret_cast<__ubuf__ uint8_t*>(packed_scale.ptr()),
                                                  1, live * 4, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);

@@ -63,7 +63,7 @@ static std::pair<torch::Tensor, torch::Tensor> decode_c2(
 }
 
 template <bool Prefill, uint32_t Ratio>
-static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
+static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
     const torch::Tensor& rope_cos, const torch::Tensor& wk, const torch::Tensor& norm_weight,
@@ -76,7 +76,8 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
     uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
-    uint32_t candidate_block_size, bool prefer_lower_index) {
+    uint32_t candidate_block_size, bool prefer_lower_index,
+    const torch::Tensor* dense_k, const torch::Tensor* dense_sf) {
     DJ_HOST_ASSERT(!prefer_lower_index || (Prefill && Ratio == 2));
     DJ_HOST_ASSERT(Ratio == 1 || (!kv_hidden && !candidate_blocks && !candidate_block_size));
     const auto& source = kv_hidden ? *kv_hidden : x;
@@ -122,6 +123,26 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
         check_dst(*state_cache);
         DJ_HOST_ASSERT(!state_cache->is_alias_of(cmp_kv_cache) && !state_cache->is_alias_of(index_k_cache));
     }
+    if (dense_k) {
+        // The caller owns the complete contiguous K and scale buffers through all consumers.
+        // Prevalidate request starts, emitted positions and unique destinations on the CPU.
+        DJ_HOST_ASSERT(dense_sf && Prefill && Ratio == 2 && prefer_lower_index &&
+                       index_k_cache.size(1) == 64 && max_context_len >= 32768u && max_context_len <= 65536u);
+        DJ_HOST_ASSERT(dense_k->dim() == 2 && dense_k->size(1) == 64 && dense_k->size(0) >= max_context_len &&
+                       dense_k->size(0) <= INT32_MAX && dense_k->scalar_type() == torch::kInt8);
+        DJ_HOST_ASSERT(dense_sf->dim() == 2 && dense_sf->size(0) == dense_k->size(0) &&
+                       dense_sf->size(1) == 2 && dense_sf->scalar_type() == torch::kInt16 &&
+                       !dense_sf->is_alias_of(*dense_k));
+        for (const auto* dst : {dense_k, dense_sf}) {
+            check_dst(*dst);
+            DJ_HOST_ASSERT(dst->device() == x.device() && dst->is_contiguous() &&
+                           !dst->is_alias_of(cmp_kv_cache) && !dst->is_alias_of(index_k_cache) &&
+                           !dst->is_alias_of(*state_cache));
+            if (!dst->is_meta())
+                DJ_HOST_ASSERT(reinterpret_cast<uintptr_t>(dst->data_ptr()) % 32 == 0 &&
+                               at_npu::native::get_npu_format(*dst) == ACL_FORMAT_ND);
+        }
+    }
     const auto starts = Prefill && Ratio == 1 ? cu_seqlens->narrow(0, 0, cu_seqlens->numel() - 1) : *start_pos;
     const auto cmp = mega_compressor::prepare(
         Prefill ? source : source.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
@@ -132,8 +153,56 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
         block_table, max_context_len, indices, topk, schedule_meta, false, true, candidate_blocks, candidate_block_size,
-        &cmp, Ratio, prefer_lower_index);
+        &cmp, Ratio, prefer_lower_index, dense_k, dense_sf);
     return {result.first, cmp.output};
+}
+
+template <bool Prefill, uint32_t Ratio>
+static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, const torch::Tensor& wk, const torch::Tensor& norm_weight,
+    const torch::Tensor& positions, const torch::Tensor& cos_sin_cache, const torch::Tensor& slots,
+    const torch::Tensor& index_k_cache, const torch::Tensor& wkv, const std::optional<torch::Tensor>& wgate,
+    const std::optional<torch::Tensor>& state_cache, const torch::Tensor& cmp_norm_weight, const std::optional<torch::Tensor>& start_pos,
+    const torch::Tensor& cmp_cos_sin_cache, const torch::Tensor& cmp_kv_cache,
+    const std::optional<torch::Tensor>& state_block_table, const std::optional<torch::Tensor>& cu_seqlens, const std::optional<torch::Tensor>& cu_compressed_seqlens, float norm_eps,
+    float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
+    const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
+    uint32_t candidate_block_size, bool prefer_lower_index) {
+    return full_index_fixed_impl<Prefill, Ratio>(
+        x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin,
+        rope_cos, wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache,
+        wkv, wgate, state_cache, cmp_norm_weight, start_pos, cmp_cos_sin_cache, cmp_kv_cache,
+        state_block_table, cu_seqlens, cu_compressed_seqlens, norm_eps, softmax_scale, eps, is_neox,
+        context_lens, block_table, max_context_len, indices, topk, schedule_meta, kv_hidden,
+        candidate_blocks, candidate_block_size, prefer_lower_index, nullptr, nullptr);
+}
+
+static std::pair<torch::Tensor, torch::Tensor> full_index_dense(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, const torch::Tensor& wk, const torch::Tensor& norm_weight,
+    const torch::Tensor& positions, const torch::Tensor& cos_sin_cache, const torch::Tensor& slots,
+    const torch::Tensor& index_k_cache, const torch::Tensor& wkv, const std::optional<torch::Tensor>& wgate,
+    const std::optional<torch::Tensor>& state_cache, const torch::Tensor& cmp_norm_weight, const std::optional<torch::Tensor>& start_pos,
+    const torch::Tensor& cmp_cos_sin_cache, const torch::Tensor& cmp_kv_cache,
+    const std::optional<torch::Tensor>& state_block_table, const std::optional<torch::Tensor>& cu_seqlens, const std::optional<torch::Tensor>& cu_compressed_seqlens, float norm_eps,
+    float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
+    const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
+    uint32_t candidate_block_size, bool prefer_lower_index,
+    const torch::Tensor& dense_k, const torch::Tensor& dense_sf) {
+    return full_index_fixed_impl<true, 2>(
+        x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin,
+        rope_cos, wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache,
+        wkv, wgate, state_cache, cmp_norm_weight, start_pos, cmp_cos_sin_cache, cmp_kv_cache,
+        state_block_table, cu_seqlens, cu_compressed_seqlens, norm_eps, softmax_scale, eps, is_neox,
+        context_lens, block_table, max_context_len, indices, topk, schedule_meta, kv_hidden,
+        candidate_blocks, candidate_block_size, prefer_lower_index, &dense_k, &dense_sf);
 }
 
 static void register_decode_c2(pybind11::module_& m) {
@@ -181,6 +250,21 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
     bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
     bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);
     bind("mega_full_index_prefill_c2", &full_index_fixed<true, 2>);
+    m.def("mega_full_index_prefill_c2_dense", &full_index_dense,
+          "Experimental aligned 4096-row C2 producer. indices are cumulative compressed offsets. "
+          "Both dense buffers must contain the history, with reserved suffixes and disjoint storage.",
+          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
+          py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
+          py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
+          py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate") = py::none(),
+          py::arg("state_cache") = py::none(), py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(),
+          py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(),
+          py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("prefer_lower_index") = true, py::arg("dense_k"), py::arg("dense_sf"));
 }
 
 } // namespace deep_gemm::index_prolog

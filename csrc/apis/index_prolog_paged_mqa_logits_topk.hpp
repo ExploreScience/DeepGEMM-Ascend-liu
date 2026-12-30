@@ -16,7 +16,8 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
     const torch::Tensor& indices, uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     bool use_ascend_kv_layout, bool sorted_index,
     const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size,
-    const mega_compressor::Prepared* compressor, uint32_t fixed_ratio = 0, bool prefer_lower_index = false) {
+    const mega_compressor::Prepared* compressor, uint32_t fixed_ratio = 0, bool prefer_lower_index = false,
+    const torch::Tensor* dense_k = nullptr, const torch::Tensor* dense_sf = nullptr) {
     const auto device = qr.device();
     const bool meta = qr.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1);
@@ -79,7 +80,7 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
         launch_decode_c2(*compressor, a, wqb, ww, wk, norm_weight, cos_sin_cache, index_k_cache,
                          context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, block_topk ? 0u : mode,
                          softmax_scale, eps, max_context_len, fixed_ratio, t, candidate_blocks, candidate_block_size,
-                         block_topk, prefer_lower_index);
+                         block_topk, prefer_lower_index, dense_k, dense_sf);
         return {tokens, index_k_cache};
     }
     const auto code = std::format(R"(
