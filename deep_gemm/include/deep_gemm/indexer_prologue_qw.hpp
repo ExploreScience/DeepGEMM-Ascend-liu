@@ -121,7 +121,7 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
 // Q heads in a group share the activation and its scales in L1. The short
 // Ascend 950 schedule sends each 128-channel head to the Vector as it finishes.
 // Larger groups project adjacent heads together and send each pair with one FIX.
-template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
+template <bool kND, uint32_t kGroupHeads, uint32_t kStoreHeads, bool kIndexed>
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
@@ -230,7 +230,7 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
             constexpr ub_ptr<uint8_t> scale(kMaxRowsPerAiv, scale_pitch, packed.offset(1));
             static_assert(scale.offset(1) <= UBSizeBytes - 8 * 1024);
             if (valid) {
-                load_rope<kND>(sn, cs, nd, first, valid);
+                load_rope<kIndexed>(sn, cs, nd, first, valid);
             }
             // One row tile can keep its RoPE tables while retiring two independent 16-head bands.
             for (uint32_t band = 0; band < kGroupHeads; band += kStoreHeads) {
@@ -241,8 +241,9 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                         auto* scores = reinterpret_cast<__ubuf__ float*>(out * kScoreSlotBytes);
 #pragma unroll
                         for (uint32_t i = 0; i < kHeadsPerProjection; ++i) {
-                            vf_finish_q<kStoreHeads, kND>(scores + i * 128, sine.ptr(), cosine.ptr(),
-                                                     packed.ptr() + (h + i) * 64, scale.ptr() + (h + i) * 4, valid, kN);
+                            vf_finish_q<kStoreHeads, kIndexed>(scores + i * 128, sine.ptr(), cosine.ptr(),
+                                                              packed.ptr() + (h + i) * 64, scale.ptr() + (h + i) * 4,
+                                                              valid, kN);
                         }
                     }
                     asc_sync_intra_arrive(PIPE_V, 2 + out);
@@ -278,8 +279,9 @@ struct StoreFloatWeights {
     }
 };
 
+// QWK indexes the compact RoPE cache even when its projection weights are FRACTAL_NZ.
 template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
-          uint32_t kStoreHeads = 16, bool kND = false>
+          uint32_t kStoreHeads = 16, bool kND = false, bool kIndexed = kND>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
@@ -318,8 +320,8 @@ __aicore__ inline void run(
                 auto* scores = reinterpret_cast<__ubuf__ float*>(slot * 64 * 128 * sizeof(float));
                 if constexpr (kQ) {
                     const uint64_t token_head = first * kHeads + head;
-                    load_rope<kND>(rope_sin, rope_cos, nd, first, valid);
-                    finish_q<kND>(scores, q + token_head * 64, descale_q + token_head * 4, valid);
+                    load_rope<kIndexed>(rope_sin, rope_cos, nd, first, valid);
+                    finish_q<kIndexed>(scores, q + token_head * 64, descale_q + token_head * 4, valid);
                 } else {
                     WeightStore::store(scores, w + first * kHeads, softmax_scale, valid);
                 }
@@ -338,17 +340,17 @@ __aicore__ inline void run(
     const bool concurrent = tokens <= kQRows && get_block_num() >= 24;
     if (concurrent) {
         if (block_idx < 16)
-            project_q_head_groups<kND, 2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q,
-                                         tokens, sequence, nd);
+            project_q_head_groups<kND, 2, 2, kIndexed>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                                       q, descale_q, tokens, sequence, nd);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     } else if (tokens % (kQRows * get_block_num()) == 0) {
         // Whole waves of row tiles give every core a complete 32-head row tile.
-        project_q_head_groups<kND, 32, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
-                                                    descale_q, tokens, sequence, nd);
+        project_q_head_groups<kND, 32, kStoreHeads, kIndexed>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                                              q, descale_q, tokens, sequence, nd);
 #endif
     } else if (tokens >= 256) {
-        project_q_head_groups<kND, 16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q,
-                                                    descale_q, tokens, sequence, nd);
+        project_q_head_groups<kND, 16, kStoreHeads, kIndexed>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                                              q, descale_q, tokens, sequence, nd);
     } else {
         for (uint32_t head = block_idx; head < kHeads; head += get_block_num())
             for (uint32_t start = 0; start < tokens; start += kQRows)

@@ -9,7 +9,8 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
                                           __gm__ bfloat16_t* x, __gm__ bfloat16_t* ww,
                                           __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                           __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf,
-                                          uint32_t s, uint32_t rank, uint64_t x_stride, uint64_t w_stride) {
+                                          uint32_t s, uint32_t rank, uint64_t x_stride, uint64_t w_stride,
+                                          uint32_t qr_pitch) {
     constexpr uint32_t m = 128, n = 32, k = 5120, window = 512, mad_k = 128;
     constexpr uint32_t stages = 3, stride = 32 * 1024;
     static_assert(Rows == 64 || Rows == 128);
@@ -45,7 +46,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
     const auto load = [&](uint32_t p, uint32_t slot) __aicore__ {
         copy_gm_to_l1(a1.offset_bytes(w_offset(slot)), input.index(row, p * window), m, window,
                       asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        ipqw::load_nz_weight(b1.offset_bytes(w_offset(slot)), ww, n, 0, p * window);
+        ipqw::load_weight<false, k>(b1.offset_bytes(w_offset(slot)), ww, n, 0, p * window);
     };
 
     // Rows64 exchanges one Q slot for a wider W continuation and a shorter prefix.
@@ -79,7 +80,6 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
             return u < 2 ? bs_first : u < 4 ? bs_next : bs_last;
     };
     const gm_ptr<float8_e4m3_t> q_input(q_k, reinterpret_cast<uintptr_t>(qr));
-    const gm_ptr<int16_t> xs(q_k / 64, reinterpret_cast<uintptr_t>(qr_sf));
     const gm_ptr<int16_t> ws(q_k / 64, reinterpret_cast<uintptr_t>(wqb_sf));
     const auto load_q = [&](uint32_t j) __aicore__ {
         const uint32_t h = j % q_slots;
@@ -87,7 +87,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
         if (j < first_single) {
             const uint32_t pair = j / chunks, u = j % chunks;
             const uint32_t column = pair * q_n, inner = u * chunk;
-            ipqw::load_nz_weight(qb1[h], wqb, 4096, column, inner);
+            ipqw::load_weight<false, q_k>(qb1[h], wqb, 4096, column, inner);
             if (Rows == 64 ? u == 0 : (u & 1) == 0) {
                 const auto bs = pair_bs(pair, u);
                 copy_gm_to_l1_mx(bs, ws.index(column, inner / 64), q_n, bs.shape_k);
@@ -96,7 +96,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
             const uint32_t tail = j - first_single, u = tail % 3, column = (first_head + tail / 3) * head_n;
             const uint32_t width = u == 2 ? chunk : window;
             const l1_ptr<float8_e4m3_t> b(head_n, width, qb1.offset(h));
-            ipqw::load_nz_weight(b, wqb, 4096, column, u * window);
+            ipqw::load_weight<false, q_k>(b, wqb, 4096, column, u * window);
             if constexpr (Rows == 64) {
                 if (tail % 6 == 0)
                     copy_gm_to_l1_mx(pair_bs(column / q_n, 0), ws.index(column, 0), q_n, q_k / 64);
@@ -110,7 +110,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
     const auto load_tail = [&](uint32_t i) __aicore__ {
         const uint32_t col = prefix * window + i * w_chunk;
         copy_gm_to_l1(tail_a, input.index(row, col), m, w_chunk, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        ipqw::load_nz_weight(tail_b, ww, n, 0, col);
+        ipqw::load_weight<false, k>(tail_b, ww, n, 0, col);
         notify(l1_ready, 7);
     };
 
@@ -152,7 +152,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
     }
     if constexpr (Rows == 64) {
         copy_gm_to_l1(qa1, q_input.index(row, 0), m, q_k);
-        copy_gm_to_l1_mx(qas1, xs.index(row, 0), m, q_k / 64);
+        ipqw::load_pairs(qas1, qr_sf, qr_pitch, row, 0, m);
         load_q(0);
         load_q(1);
     } else {
@@ -218,7 +218,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
             notify(l1_ready, 0);
         } else if (p == 1) {
             copy_gm_to_l1(qa1, q_input.index(row, 0), m, q_k);
-            copy_gm_to_l1_mx(qas1, xs.index(row, 0), m, q_k / 64);
+            ipqw::load_pairs(qas1, qr_sf, qr_pitch, row, 0, m);
         } else if (p == 2) {
             load_q(0);
             load_q(1);

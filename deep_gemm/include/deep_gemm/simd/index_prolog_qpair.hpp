@@ -98,7 +98,21 @@ __simd_callee__ inline void paired_q_scales(vector_uint16_t mag_a, vector_uint16
     asc_shiftleft_scalar(delta, delta, 7, eight);
 }
 
+template <bool Indexed>
+__simd_callee__ inline void load_pair_angles(__ubuf__ float* sin_table, __ubuf__ float* cos_table,
+                                             vector_float& sine, vector_float& cosine) {
+    if constexpr (Indexed) {
+        vector_float angles;
+        asc_loadalign(angles, cos_table);
+        asc_intlv(cosine, sine, angles, angles);
+    } else {
+        asc_loadalign(sine, sin_table);
+        asc_loadalign(cosine, cos_table);
+    }
+}
+
 // Fuse the two adjacent heads delivered by one FIX and reuse the RoPE registers.
+template <bool Indexed>
 __simd_vf__ inline void vf_finish_q_pair(__ubuf__ float* scores, __ubuf__ float* sin_table,
                                         __ubuf__ float* cos_table, __ubuf__ uint8_t* packed,
                                         __ubuf__ uint8_t* scale_bytes) {
@@ -119,8 +133,7 @@ __simd_vf__ inline void vf_finish_q_pair(__ubuf__ float* scores, __ubuf__ float*
     asc_add_scalar(groups_b, groups, uint16_t{4}, asc_create_mask_b16(PAT_ALL));
     for (uint32_t r = 0; r < 64; ++r) {
         vector_float sine, cosine;
-        asc_loadalign(sine, sin_table + r * 64);
-        asc_loadalign(cosine, cos_table + r * 64);
+        load_pair_angles<Indexed>(sin_table + r * 64, cos_table + r * 64, sine, cosine);
         vector_uint16_t high_a, high_b, mag_a, mag_b;
         prepare_q_head(scores + r * 256, sine, cosine, partner, even_sign, high_a, mag_a);
         prepare_q_head(scores + r * 256 + 128, sine, cosine, partner, even_sign, high_b, mag_b);
@@ -132,6 +145,7 @@ __simd_vf__ inline void vf_finish_q_pair(__ubuf__ float* scores, __ubuf__ float*
 }
 
 // A single-head FIX supplies 64 rows. Pair adjacent rows for the eight-group scale reduction.
+template <bool Indexed>
 __simd_vf__ inline void vf_finish_q_rows(__ubuf__ float* scores, __ubuf__ float* sin_table,
                                         __ubuf__ float* cos_table, __ubuf__ uint8_t* packed,
                                         __ubuf__ uint8_t* scale_bytes) {
@@ -151,11 +165,9 @@ __simd_vf__ inline void vf_finish_q_rows(__ubuf__ float* scores, __ubuf__ float*
     for (uint32_t r = 0; r < 32; ++r) {
         vector_float sine, cosine;
         vector_uint16_t high_a, high_b, mag_a, mag_b;
-        asc_loadalign(sine, sin_table + r * 128);
-        asc_loadalign(cosine, cos_table + r * 128);
+        load_pair_angles<Indexed>(sin_table + r * 128, cos_table + r * 128, sine, cosine);
         prepare_q_head(scores + r * 256, sine, cosine, partner, even_sign, high_a, mag_a);
-        asc_loadalign(sine, sin_table + r * 128 + 64);
-        asc_loadalign(cosine, cos_table + r * 128 + 64);
+        load_pair_angles<Indexed>(sin_table + r * 128 + 64, cos_table + r * 128 + 64, sine, cosine);
         prepare_q_head(scores + r * 256 + 128, sine, cosine, partner, even_sign, high_b, mag_b);
         vector_int16_t delta;
         paired_q_scales<8>(mag_a, mag_b, one, reinterpret_cast<__ubuf__ uint32_t*>(scale_bytes + r * 64), delta);
