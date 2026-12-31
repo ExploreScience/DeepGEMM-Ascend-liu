@@ -48,6 +48,70 @@ def verify(cache, dense, rows, slots):
         assert torch.equal(src.index_select(0, slots), dst.index_select(0, rows)), plane
 
 
+def _pack_metadata(args):
+    """Match DeepInfer's H2D batch: one byte storage, 256-byte aligned offsets."""
+    names = ("block_table", "indices", "dense_slots", "slots", "positions", "context_lens", "cu_seqlens")
+    sizes = [(args[k].nbytes + 255) // 256 * 256 for k in names]
+    buf = torch.empty(sum(sizes), dtype=torch.uint8, device=args["indices"].device)
+    offset = 0
+    for name, size in zip(names, sizes):
+        src = args[name]
+        assert src.is_contiguous()
+        view = buf.view(src.dtype).as_strided(src.shape, src.stride(), offset // src.element_size())
+        args[name] = view.copy_(src)
+        offset += size
+    args["dense_starts"] = args["indices"]
+
+
+def _check_c1_aliases(op, args):
+    # Run the same operation from identical snapshots, including all writable planes.
+    writes = ("index_k_cache", "cmp_kv_cache", "candidate_blocks", "dense_k", "dense_sf")
+    control = dict(args)
+    for name in writes:
+        control[name] = args[name].clone()
+    expected = op(**control)
+
+    def reject(**changes):
+        with pytest.raises((RuntimeError, ValueError), match="alias_of|overlapping"):
+            op(**dict(args, **changes))
+
+    starts = args["dense_starts"]
+    shifted = torch.cat((starts, starts[:1]))
+    reject(indices=shifted[:-1], dense_starts=shifted[1:])
+    reject(dense_starts=args["dense_slots"][:starts.numel()])
+    sf = args["dense_sf"]
+    for src in ("index_k_cache", "cmp_kv_cache", "dense_k", "candidate_blocks"):
+        reject(dense_sf=args[src].view(torch.int16).flatten()[:sf.numel()].view_as(sf))
+
+    # A view of the upper half of int64 positions overlaps in bytes even
+    # though the int32 element offset is beyond the last int64 element.
+    positions = args["positions"].long()
+    reject(positions=positions, dense_slots=positions.view(torch.int32)[positions.numel():])
+    _pack_metadata(args)
+    actual = op(**args)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), want.cpu(), rtol=0, atol=0)
+    for name in writes:
+        torch.testing.assert_close(args[name].cpu(), control[name].cpu(), rtol=0, atol=0, msg=name)
+    return actual
+
+
+def _split_c1_reference(dg, monkeypatch):
+    # Full Q with 128-row pages can lose K rows in the RC3 four-way writer.
+    # Populate K independently, then use the four-way read-only Q/W + MQA path.
+    four_way = dg.index_prolog_paged_mqa_logits_topk
+
+    def reference(**args):
+        dg.index_prolog_k(**{k: args[k] for k in (
+            "latent", "wk", "norm_weight", "positions", "cos_sin_cache", "slots", "index_k_cache", "eps", "is_neox"
+        )})
+        for name in ("latent", "positions", "slots"):
+            args[name] = args[name][:0]
+        return four_way(**args)
+
+    monkeypatch.setattr(dg, "index_prolog_paged_mqa_logits_topk", reference)
+
+
 @pytest.mark.parametrize("path,kept", [
     ("prefill_c1", None), ("prefill_c1", 134), ("decode_c1", None), ("decode_c2", None),
 ])
@@ -60,13 +124,16 @@ def test_nonpaged_mirror(dg, monkeypatch, path, kept):
         if path == "prefill_c1":
             # RC3 supplies the very same offset tensor for both read-only roles.
             inputs["indices"] = dense["dense_starts"]
-            shifted = torch.cat((inputs["indices"], inputs["indices"][:1]))
-            with pytest.raises((RuntimeError, ValueError)):
-                op(**dict(inputs, indices=shifted[:-1]), **dict(dense, dense_starts=shifted[1:]))
+            if kept is not None:
+                # Exercise mixed element widths in a valid batched copy too.
+                inputs["positions"] = inputs["positions"].long()
         # Page zero cannot describe the randomized history. Slot writes still
         # use physical addresses, while all MQA reads must use the mirror.
         inputs["block_table"] = torch.zeros_like(inputs["block_table"])
-        result = op(**inputs, **dense)
+        if path == "prefill_c1":
+            result = _check_c1_aliases(op, dict(**inputs, **dense))
+        else:
+            result = op(**inputs, **dense)
         verify(inputs["index_k_cache"], dense, rows, slots)
         return result
 
@@ -76,6 +143,8 @@ def test_nonpaged_mirror(dg, monkeypatch, path, kept):
     elif path == "decode_c1":
         check_fixed_index(dg, path, 16, 65542, 128, candidate=(8, 2048))
     else:
+        if kept is None:
+            _split_c1_reference(dg, monkeypatch)
         check_fixed_index(dg, path, 4, 8193, 128, candidate=(8, 2048), kept=kept)
 
 

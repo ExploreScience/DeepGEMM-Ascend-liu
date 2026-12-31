@@ -5,6 +5,24 @@
 
 namespace deep_gemm::index_prolog {
 
+// DeepInfer batches metadata transfers into a single byte buffer. Only plain,
+// contiguous read-only views can prove disjointness within that storage.
+static bool separate_linear_metadata(const torch::Tensor& a, const torch::Tensor& b) {
+    if (!a.is_alias_of(b))
+        return true;
+    const auto plain = [](const torch::Tensor& t) {
+        return t.device().type() == c10::DeviceType::PrivateUse1 && t.layout() == at::kStrided &&
+               t.is_contiguous() && at_npu::native::get_npu_format(t) == ACL_FORMAT_ND;
+    };
+    if (a.device() != b.device() || !plain(a) || !plain(b))
+        return false;
+    // storage_offset is in elements of each view's dtype, not bytes.
+    const auto begin_a = static_cast<size_t>(a.storage_offset()) * a.element_size();
+    const auto begin_b = static_cast<size_t>(b.storage_offset()) * b.element_size();
+    return a.numel() == 0 || b.numel() == 0 ||
+           begin_a + a.nbytes() <= begin_b || begin_b + b.nbytes() <= begin_a;
+}
+
 static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
@@ -23,18 +41,26 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
         const auto& [keys, sf, starts, destinations] = *linear;
         for (const auto& v : *linear) {
             DJ_HOST_ASSERT(v.device() == qr.device() && v.is_contiguous());
-            for (const auto* src : {&index_k_cache, &block_table, &context_lens, &indices, &slots,
-                                    &positions, &x, &qr, &latent, &wk, &wqb, &ww, &norm_weight,
+            for (const auto* src : {&index_k_cache, &x, &qr, &latent, &wk, &wqb, &ww, &norm_weight,
                                     &cos_sin_cache, &descale_qr, &descale_wqb, &rope_sin, &rope_cos}) {
-                // DeepInfer uses one request-major offset vector for both read-only
-                // inputs. No other overlap (including shifted views) is permitted.
-                if (&v != &starts || src != &indices || !starts.is_same(indices))
+                DJ_HOST_ASSERT(!v.is_alias_of(*src));
+            }
+            for (const auto* src : {&block_table, &context_lens, &indices, &slots, &positions}) {
+                // Only this exact read-only tensor may play both roles.
+                if (&v == &starts && src == &indices && starts.is_same(indices))
+                    continue;
+                if (&v == &starts || &v == &destinations) {
+                    DJ_HOST_ASSERT(separate_linear_metadata(v, *src), "overlapping linear index metadata");
+                } else {
                     DJ_HOST_ASSERT(!v.is_alias_of(*src));
+                }
             }
             DJ_HOST_ASSERT(!candidate_blocks || !v.is_alias_of(*candidate_blocks));
-            for (const auto& other : *linear)
-                DJ_HOST_ASSERT(&other == &v || !v.is_alias_of(other));
+            // The writable planes must have separate storage, even for adjacent views.
+            for (const auto* plane : {&keys, &sf})
+                DJ_HOST_ASSERT(plane == &v || !v.is_alias_of(*plane));
         }
+        DJ_HOST_ASSERT(separate_linear_metadata(starts, destinations), "overlapping dense_starts and dense_slots");
         DJ_HOST_ASSERT(keys.dim() == 2 && keys.size(1) == 64 && keys.scalar_type() == torch::kInt8);
         DJ_HOST_ASSERT(keys.size(0) >= max_context_len && keys.size(0) <= INT32_MAX);
         DJ_HOST_ASSERT(sf.sizes() == at::IntArrayRef({keys.size(0), 2}) && sf.scalar_type() == torch::kInt16);
@@ -233,6 +259,18 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
     check_dst(cmp_kv_cache);
     check_dst(index_k_cache);
     DJ_HOST_ASSERT(separate_cache_pages(cmp_kv_cache, index_k_cache));
+    if (linear) {
+        // Compressor-only arguments are not visible to paged_topk_impl.
+        const auto& [keys, sf, starts, destinations] = *linear;
+        for (const auto& v : *linear)
+            DJ_HOST_ASSERT(!v.is_alias_of(cmp_kv_cache));
+        for (const auto* plane : {&keys, &sf}) {
+            for (const auto* src : {&source, &wkv, &cmp_norm_weight, &cmp_cos_sin_cache})
+                DJ_HOST_ASSERT(!plane->is_alias_of(*src));
+            for (const auto* src : {&start_pos, &cu_seqlens, &schedule_meta})
+                DJ_HOST_ASSERT(!*src || !plane->is_alias_of(**src));
+        }
+    }
     if (state_cache) {
         check_dst(*state_cache);
         DJ_HOST_ASSERT(!state_cache->is_alias_of(cmp_kv_cache) && !state_cache->is_alias_of(index_k_cache));
