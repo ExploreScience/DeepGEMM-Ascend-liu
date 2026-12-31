@@ -65,6 +65,24 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### Fused index projections
+
+`deep_gemm.index_prolog` now takes query positions and a compact RoPE table
+instead of expanded sine and cosine tensors. Update callers together with the extension:
+
+```python
+q, descale_q, w, index_k_cache = deep_gemm.index_prolog(
+    x, qr, wqb, ww, descale_qr, descale_wqb, q_positions, q_cos_sin_cache,
+    latent, wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache,
+    softmax_scale=softmax_scale, eps=eps, is_neox=is_neox,
+)
+```
+
+- For `T` queries, pass `descale_qr` as row- or column-major `int16[T, 20]` MX scale pairs. Keep `wqb` and `ww` in `FRACTAL_NZ` format.
+- `q_positions` is a contiguous `int32[T]` tensor indexing contiguous `float32[L, 64]` rows of `q_cos_sin_cache` (32 cosines followed by 32 sines). All indices must be in `[0, L)`.
+- `positions` and `cos_sin_cache` apply to compressed keys, whose count can differ from `T`. The kernel updates `index_k_cache` in place; it must not share storage with other arguments.
+- The kernel returns packed FP4 queries as `int8[T, 32, 64]`, scales as `int16[T, 32, 2]`, weights as `bfloat16[T, 32]` after FP32 scaling, and the updated cache.
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:

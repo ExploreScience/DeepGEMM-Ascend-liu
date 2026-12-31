@@ -9,7 +9,8 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
                                           __gm__ bfloat16_t* x, __gm__ bfloat16_t* ww,
                                           __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                           __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf,
-                                          uint32_t s, uint32_t rank, uint64_t x_stride, uint64_t w_stride) {
+                                          uint32_t s, uint32_t rank, uint64_t x_stride, uint64_t w_stride,
+                                          uint32_t qr_pitch) {
     constexpr uint32_t m = 128, n = 32, k = 5120, window = 512, mad_k = 128;
     constexpr uint32_t stages = 3, stride = 32 * 1024;
     static_assert(Rows == 64 || Rows == 128);
@@ -79,7 +80,6 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
             return u < 2 ? bs_first : u < 4 ? bs_next : bs_last;
     };
     const gm_ptr<float8_e4m3_t> q_input(q_k, reinterpret_cast<uintptr_t>(qr));
-    const gm_ptr<int16_t> xs(q_k / 64, reinterpret_cast<uintptr_t>(qr_sf));
     const gm_ptr<int16_t> ws(q_k / 64, reinterpret_cast<uintptr_t>(wqb_sf));
     const auto load_q = [&](uint32_t j) __aicore__ {
         const uint32_t h = j % q_slots;
@@ -152,7 +152,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
     }
     if constexpr (Rows == 64) {
         copy_gm_to_l1(qa1, q_input.index(row, 0), m, q_k);
-        copy_gm_to_l1_mx(qas1, xs.index(row, 0), m, q_k / 64);
+        ipqw::load_pairs(qas1, qr_sf, qr_pitch, row, 0, m);
         load_q(0);
         load_q(1);
     } else {
@@ -218,7 +218,7 @@ __aicore__ inline void project_kwq_stream(__gm__ bfloat16_t* latent, __gm__ bflo
             notify(l1_ready, 0);
         } else if (p == 1) {
             copy_gm_to_l1(qa1, q_input.index(row, 0), m, q_k);
-            copy_gm_to_l1_mx(qas1, xs.index(row, 0), m, q_k / 64);
+            ipqw::load_pairs(qas1, qr_sf, qr_pitch, row, 0, m);
         } else if (p == 2) {
             load_q(0);
             load_q(1);

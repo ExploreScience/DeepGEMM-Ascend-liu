@@ -28,7 +28,7 @@ static Prepared prepare(
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
     const torch::Tensor& rope_cos, const std::optional<torch::Tensor>& q,
     const std::optional<torch::Tensor>& descale_q, const std::optional<torch::Tensor>& w,
-    bool sparse_format = false, bool materialize = true) {
+    bool sparse_format = false, bool materialize = true, bool indexed = false) {
     constexpr int64_t hidden = 5120, rank = 1280, heads = 32, dim = 128, rope = 64;
     const auto device = qr.device();
     const bool meta = qr.is_meta() && runtime->get_dry_run();
@@ -40,9 +40,21 @@ static Prepared prepare(
     DJ_HOST_ASSERT(x.dim() == 2 && x.size(0) >= t && x.size(1) == hidden && x.scalar_type() == torch::kBFloat16);
     DJ_HOST_ASSERT(wqb.sizes() == at::IntArrayRef({heads * dim, rank}) && wqb.element_size() == 1);
     DJ_HOST_ASSERT(ww.sizes() == at::IntArrayRef({heads, hidden}) && ww.scalar_type() == torch::kBFloat16);
-    DJ_HOST_ASSERT(rope_sin.sizes() == at::IntArrayRef({t, rope}) && rope_cos.sizes() == rope_sin.sizes());
-    DJ_HOST_ASSERT(rope_sin.scalar_type() == torch::kFloat && rope_cos.scalar_type() == torch::kFloat);
-    DJ_HOST_ASSERT(descale_qr.numel() == t * (rank / 32) && descale_qr.element_size() == 1);
+    if (indexed) {
+        // Standalone QWK passes positions and compact rows instead of expanded sin/cos.
+        const auto& ids = rope_sin;
+        const auto& table = rope_cos;
+        DJ_HOST_ASSERT(ids.sizes() == at::IntArrayRef({t}) && ids.scalar_type() == torch::kInt);
+        DJ_HOST_ASSERT(table.dim() == 2 && table.size(1) == rope && table.scalar_type() == torch::kFloat);
+        DJ_HOST_ASSERT(table.size(0) > 0 && table.size(0) <= INT32_MAX);
+        DJ_HOST_ASSERT(descale_qr.sizes() == at::IntArrayRef({t, rank / 64}) && descale_qr.scalar_type() == torch::kShort);
+        DJ_HOST_ASSERT(descale_qr.is_contiguous() || (descale_qr.stride(0) == 1 && descale_qr.stride(1) >= t &&
+                       descale_qr.stride(1) <= INT32_MAX), "expected row or column major MX pairs");
+    } else {
+        DJ_HOST_ASSERT(rope_sin.sizes() == at::IntArrayRef({t, rope}) && rope_cos.sizes() == rope_sin.sizes());
+        DJ_HOST_ASSERT(rope_sin.scalar_type() == torch::kFloat && rope_cos.scalar_type() == torch::kFloat);
+        DJ_HOST_ASSERT(descale_qr.numel() == t * (rank / 32) && descale_qr.element_size() == 1);
+    }
     DJ_HOST_ASSERT(descale_wqb.numel() == heads * dim * (rank / 32) && descale_wqb.element_size() == 1);
     if (!meta) {
         for (const auto* weight : {&wqb, &ww}) {
@@ -58,11 +70,15 @@ static Prepared prepare(
     }
     // Preserve the logical row order for strided ND views. Offset byte views of
     // MX scales can also need a fresh base address for the paired-scale DMA.
-    const auto nd = [&](const torch::Tensor& v) {
+    const auto nd = [&](const torch::Tensor& v, bool scale_pairs = false) {
         if (!meta) {
             const auto fmt = at_npu::native::get_npu_format(v);
             DJ_HOST_ASSERT(fmt == ACL_FORMAT_ND || fmt == ACL_FORMAT_NCHW || fmt == ACL_FORMAT_NHWC,
                            "activation, scale and RoPE inputs must be ND");
+        }
+        if (indexed) {
+            DJ_HOST_ASSERT(scale_pairs || v.is_contiguous(), "only query MX pairs may be transposed");
+            return v;
         }
         auto result = v.contiguous();
         if (!meta && reinterpret_cast<uintptr_t>(result.data_ptr()) % 32)
@@ -70,7 +86,7 @@ static Prepared prepare(
         return result;
     };
     const auto x_data = nd(x.narrow(0, 0, t)), qr_data = nd(qr);
-    const auto qr_sf = nd(descale_qr), wqb_sf = nd(descale_wqb);
+    const auto qr_sf = nd(descale_qr, true), wqb_sf = nd(descale_wqb);
     const auto sin = nd(rope_sin), cos = nd(rope_cos);
 
     const auto output = [&](const std::optional<torch::Tensor>& dst, at::IntArrayRef shape, at::ScalarType type) {

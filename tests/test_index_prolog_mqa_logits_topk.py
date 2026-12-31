@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from test_index_prolog import dg as dg, make_case
+from test_index_prolog import dg as dg, make_case, prolog_inputs
 from index_fusion_reference import assert_valid_topk
 
 PAD = torch.iinfo(torch.int32).max
@@ -65,9 +65,8 @@ def inputs(dg, t, s, n, k, *, edge=False, ties=False, candidate=0, external=Fals
     ref_kv = kv if external else unpack(ref)
 
     def chain():
-        q, sf, w, _ = dg.index_prolog(**prolog, index_k_cache=ref)
-        query = q.view(torch.int8), sf.view(t, 32, 4).view(torch.int16)
-        return dg.fp8_fp4_mqa_logits(query, ref_kv, w.bfloat16(),
+        q, sf, w, _ = dg.index_prolog(**prolog_inputs(a), **b, index_k_cache=ref)
+        return dg.fp8_fp4_mqa_logits((q, sf), ref_kv, w,
                                       **{key: value for key, value in dense.items() if key != 'topk'})
 
     def fused():

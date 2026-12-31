@@ -27,8 +27,8 @@ inline bool validate_inputs(
 
 static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
-    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
-    const torch::Tensor& rope_cos, const torch::Tensor& latent, const torch::Tensor& wk,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& q_positions,
+    const torch::Tensor& q_cos_sin_cache, const torch::Tensor& latent, const torch::Tensor& wk,
     const torch::Tensor& norm_weight, const torch::Tensor& positions, const torch::Tensor& cos_sin_cache,
     const torch::Tensor& slots, const torch::Tensor& index_k_cache, float softmax_scale, double eps, bool is_neox,
     const std::optional<torch::Tensor>& q, const std::optional<torch::Tensor>& descale_q,
@@ -37,12 +37,14 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> fo
     const bool meta = qr.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1, "index_prolog requires an NPU");
     const c10::OptionalDeviceGuard guard(meta ? std::nullopt : std::optional(device));
-    const bool nz = validate_inputs(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos,
+    const bool nz = validate_inputs(x, qr, wqb, ww, descale_qr, descale_wqb, q_positions, q_cos_sin_cache,
                                     latent, wk, norm_weight, positions, cos_sin_cache, slots,
                                     index_k_cache, softmax_scale, eps);
     for (const auto* dst : {&q, &descale_q, &w})
         DJ_HOST_ASSERT(!*dst || !index_k_cache.is_alias_of(**dst), "output aliases index_k_cache");
-    const auto a = ipqw::prepare(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, w);
+    const auto a = ipqw::prepare(x, qr, wqb, ww, descale_qr, descale_wqb, q_positions, q_cos_sin_cache,
+                                 q, descale_q, w, /*sparse_format=*/true, /*materialize=*/true, /*indexed=*/true);
+    const uint32_t qr_pitch = descale_qr.is_contiguous() ? 0 : descale_qr.stride(1);
     const uint32_t t = qr.size(0), s = latent.size(0), h = latent.size(1);
     const int blocks = runtime->get_num_sms();
     const auto schedule = plan(t, s, h, blocks, runtime->get_npu_arch());
@@ -63,14 +65,14 @@ static void __instantiate() {{
         const float hi = static_cast<float>(eps);
         jit->launch(kernel, {.num_blocks = blocks},
                     a.x.data_ptr(), a.qr.data_ptr(), wqb.data_ptr(), ww.data_ptr(), a.qr_sf.data_ptr(),
-                    a.wqb_sf.data_ptr(), a.sin.data_ptr(), a.cos.data_ptr(), a.q_result.data_ptr(),
+                    a.wqb_sf.data_ptr(), q_positions.data_ptr(), q_cos_sin_cache.data_ptr(), a.q_result.data_ptr(),
                     a.sf_result.data_ptr(), a.w_result.data_ptr(), latent.data_ptr(), wk.data_ptr(),
                     norm_weight.data_ptr(), positions.data_ptr(), cos_sin_cache.data_ptr(), slots.data_ptr(),
                     index_k_cache.data_ptr(), projected.defined() ? projected.data_ptr() : nullptr,
                     t, s, schedule.k_begin, softmax_scale, uint32_t(index_k_cache.size(1)),
                     uint64_t(index_k_cache.size(0)), uint64_t(index_k_cache.stride(0)),
                     uint64_t(latent.stride(0)), uint64_t(wk.stride(0)), uint64_t(cos_sin_cache.stride(0)),
-                    hi, static_cast<float>(eps - hi));
+                    hi, static_cast<float>(eps - hi), qr_pitch, uint32_t(q_cos_sin_cache.size(0)));
     }
     return std::tuple_cat(a.finish(q, descale_q, w), std::make_tuple(index_k_cache));
 }
@@ -79,11 +81,12 @@ static void register_apis(pybind11::module_& m) {
     namespace py = pybind11;
     m.def("index_prolog", &forward, R"doc(
 Project Q/W and update the paged index-K cache in a single mixed kernel.
-Project Q and W, rotate and quantize Q, and update the supplied Index K cache.
+Pass int16 MX pairs [T,20] (row or column major), valid int32 q_positions [T]
+and FP32 q_cos_sin_cache [L,64] (cos32 | sin32). K uses its own positions and table.
 The number of compressed keys may differ from the number of queries.
-Returns (q, descale_q, w, index_k_cache). Use separate storage for the cache.
+Returns (int8 q, int16 descale_q, BF16 w, index_k_cache). Use separate storage for the cache.
 )doc", py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"), py::arg("descale_qr"),
-          py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"), py::arg("latent"),
+          py::arg("descale_wqb"), py::arg("q_positions"), py::arg("q_cos_sin_cache"), py::arg("latent"),
           py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
           py::arg("slots"), py::arg("index_k_cache"), py::kw_only(), py::arg("softmax_scale"),
           py::arg("eps"), py::arg("is_neox") = false, py::arg("q") = py::none(),

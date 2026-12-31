@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from test_index_prolog import dg as dg, make_case
+from test_index_prolog import dg as dg, make_case, prolog_inputs
 from index_fusion_reference import assert_valid_topk
 from index_fusion_reference import cache_pair
 
@@ -58,11 +58,11 @@ def inputs(dg, t, s, length, page, group, k, *, edge=False, ties=False, candidat
                     candidate_block_size=candidate)
 
     def chain():
-        q, sf, w, _ = dg.index_prolog(**prolog, index_k_cache=ref)
-        query = q.view(torch.int8).unsqueeze(1), sf.view(t * 32, 4).view(torch.int16)
+        q, sf, w, _ = dg.index_prolog(**prolog_inputs(a), **b, index_k_cache=ref)
+        query = q.unsqueeze(1), sf.view(t * 32, 2)
         if length == 0:
             return torch.empty((t, 0))
-        return dg.fp8_fp4_paged_mqa_logits(query, ref, w.bfloat16(),
+        return dg.fp8_fp4_paged_mqa_logits(query, ref, w,
                                              **{key: value for key, value in paged.items() if key != 'topk'})
 
     def fused():

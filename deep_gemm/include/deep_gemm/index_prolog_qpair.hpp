@@ -4,23 +4,28 @@
 
 namespace deep_gemm::index_prolog {
 
-__aicore__ inline void load_pair_tables(__gm__ float* sin, __gm__ float* cos, uint64_t first) {
+template <bool Indexed>
+__aicore__ inline void load_pair_tables(__gm__ float* sin, __gm__ float* cos, uint64_t first, ipqw::NDInputs nd) {
     // The upper part of K's suffix is dead once both scalar and vector readers retire.
     asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
     asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
     constexpr ub_ptr<float> sine(64, 64, 192 * 1024), cosine(64, 64, sine.offset(1));
-    copy_gm_to_ub(sine.ptr(), sin + first * 64, 64, 64, 64 * sizeof(float));
-    copy_gm_to_ub(cosine.ptr(), cos + first * 64, 64, 64, 64 * sizeof(float));
+    if constexpr (Indexed) {
+        ipqw::gather_rope(sine.template ptr<int32_t>(), cosine.ptr(), nd, first, 64);
+    } else {
+        copy_gm_to_ub(sine.ptr(), sin + first * 64, 64, 64, 64 * sizeof(float));
+        copy_gm_to_ub(cosine.ptr(), cos + first * 64, 64, 64, 64 * sizeof(float));
+    }
 }
 
-template <bool Pos64, bool NeoX>
+template <bool Pos64, bool NeoX, bool Indexed>
 __aicore__ inline void finish_k_q0(
     __gm__ bfloat16_t* gamma, __gm__ std::conditional_t<Pos64, int64_t, int32_t>* positions,
     __gm__ float* cos_sin, __gm__ int32_t* slots, __gm__ uint8_t* cache, uint32_t tokens,
     uint32_t page_size, uint64_t pages, uint64_t page_stride, uint64_t trig_stride,
-    float eps_hi, float eps_lo, __gm__ float* sin, __gm__ float* cos) {
+    float eps_hi, float eps_lo, __gm__ float* sin, __gm__ float* cos, ipqw::NDInputs nd) {
     using Pos = std::conditional_t<Pos64, int64_t, int32_t>;
     constexpr uint32_t half = 64, n = 128, Dr = 64;
     constexpr ub_ptr<bfloat16_t> projected(half, n, 128 * 1024), weight(1, n, projected.offset(1));
@@ -66,7 +71,7 @@ __aicore__ inline void finish_k_q0(
             index_k::mark_suffix(seen.ptr(), suffix.ptr(), tail, max_slot);
         }
     }
-    load_pair_tables(sin, cos, first);
+    load_pair_tables<Indexed>(sin, cos, first, nd);
     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
     // FIX writes both halves even when this subcore has no valid K rows.
     if (row < tokens)
@@ -117,14 +122,16 @@ __aicore__ inline void finish_k_q0(
     static_assert(packed.offset(1) == 160 * 1024 && sf.offset(1) == 226 * 1024);
     wait_intra_block(PIPE_V, sub, 1);
     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
-    vf_finish_q_pair(reinterpret_cast<__ubuf__ float*>(64 * 1024), sine.ptr(), cosine.ptr(), packed.ptr(), sf.ptr());
+    vf_finish_q_pair<Indexed>(reinterpret_cast<__ubuf__ float*>(64 * 1024), sine.ptr(), cosine.ptr(),
+                              packed.ptr(), sf.ptr());
     asc_sync_intra_arrive(PIPE_V, 3);
     scatter(split, live);
 }
 
-template <uint32_t Rows, typename WeightStore>
+template <uint32_t Rows, typename WeightStore, bool Indexed>
 __aicore__ inline void finish_prefill_pairs(__gm__ float* sin, __gm__ float* cos, __gm__ uint8_t* q,
-                                           __gm__ uint8_t* q_sf, __gm__ typename WeightStore::Type* w, float scale, bool early = false) {
+                                           __gm__ uint8_t* q_sf, __gm__ typename WeightStore::Type* w,
+                                           float scale, ipqw::NDInputs nd, bool early = false) {
     static_assert(Rows == 64 || Rows == 128);
     const uint32_t sub = asc_get_sub_block_id();
     const uint64_t first = block_idx * 128 + sub * 64;
@@ -137,7 +144,7 @@ __aicore__ inline void finish_prefill_pairs(__gm__ float* sin, __gm__ float* cos
     constexpr ub_ptr<float> w_scores(64, 32, 232 * 1024);
     static_assert(scales.offset(2) == 228 * 1024 && w_scores.offset(1) <= UBSizeBytes - 8 * 1024);
     if (!early) {
-        load_pair_tables(sin, cos, first);
+        load_pair_tables<Indexed>(sin, cos, first, nd);
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
     }
@@ -158,18 +165,28 @@ __aicore__ inline void finish_prefill_pairs(__gm__ float* sin, __gm__ float* cos
             auto* sf = scales[slot].ptr() + pair * 8;
             if (band == 3 && pair >= 2) {
                 wait_intra_block(PIPE_V, sub, 6 + out);
-                vf_finish_q_rows(scores, sine.ptr(), cosine.ptr(), bytes, sf);
+                vf_finish_q_rows<Indexed>(scores, sine.ptr(), cosine.ptr(), bytes, sf);
                 wait_intra_block(PIPE_V, sub, out);
-                vf_finish_q_rows(scores + 64 * 128, sine.ptr(), cosine.ptr(), bytes + 64, sf + 4);
+                vf_finish_q_rows<Indexed>(scores + 64 * 128, sine.ptr(), cosine.ptr(), bytes + 64, sf + 4);
             } else {
                 wait_intra_block(PIPE_V, sub, out);
-                vf_finish_q_pair(scores, sine.ptr(), cosine.ptr(), bytes, sf);
+                vf_finish_q_pair<Indexed>(scores, sine.ptr(), cosine.ptr(), bytes, sf);
             }
             asc_sync_intra_arrive(PIPE_V, 2 + out);
         }
         if (band == 2) {
             wait_intra_block(PIPE_V, sub, 5);
-            WeightStore::store(w_scores.ptr(), w + first * 32, scale, 64);
+            if constexpr (Indexed) {
+                // Band 3 still needs compact RoPE rows in cosine, but the position IDs are dead.
+                constexpr ub_ptr<bfloat16_t> dst(64, 32, sine.addr);
+                static_assert(dst.offset(1) <= cosine.addr);
+                asc_vf_call<ipqw::scale_and_cast_w>(dst.ptr(), w_scores.ptr(), scale, 64u);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                copy_ub_to_gm(w + first * 32, dst, 64, 32, 32 * sizeof(bfloat16_t));
+            } else {
+                WeightStore::store(w_scores.ptr(), w + first * 32, scale, 64);
+            }
         }
         notify(ready, slot);
         wait(ready, slot);

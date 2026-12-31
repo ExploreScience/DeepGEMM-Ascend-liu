@@ -102,21 +102,26 @@ struct NDInputs {
     uint32_t cache_rows, qr_pitch, wqb_pitch;
 };
 
-template <bool kND>
+__aicore__ inline void gather_rope(__ubuf__ int32_t* ids, __ubuf__ float* table, NDInputs nd,
+                                   uint64_t first, uint32_t rows) {
+    copy_gm_to_ub(ids, nd.positions + first, 1, rows, rows * sizeof(int32_t));
+    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t id = ids[r];
+        const uint64_t safe = id < nd.cache_rows ? id : 0;
+        copy_gm_to_ub(table + r * 64, nd.cache + safe * 64, 1, 64, 64 * sizeof(float));
+    }
+}
+
+template <bool kIndexed>
 __aicore__ inline void load_rope(__gm__ float* sn, __gm__ float* cs, NDInputs nd, uint64_t first, uint32_t rows) {
     constexpr ub_ptr<float> sine(kEpilogueRows, kRopeChannels, kSinOffset);
     constexpr ub_ptr<float> cosine(kEpilogueRows, kRopeChannels, kCosOffset);
-    if constexpr (kND) {
+    if constexpr (kIndexed) {
         // The expanded sine tile is unused. Stage position IDs there for scalar indexing.
         auto* ids = reinterpret_cast<__ubuf__ int32_t*>(kSinOffset);
-        copy_gm_to_ub(ids, nd.positions + first, 1, rows, rows * sizeof(int32_t));
-        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        for (uint32_t r = 0; r < rows; ++r) {
-            const uint32_t id = ids[r];
-            const uint64_t safe = id < nd.cache_rows ? id : 0;
-            copy_gm_to_ub(cosine.ptr() + r * 64, nd.cache + safe * 64, 1, 64, 64 * sizeof(float));
-        }
+        gather_rope(ids, cosine.ptr(), nd, first, rows);
     } else {
         copy_gm_to_ub(sine.ptr(), sn + first * 64, rows, 64, 64 * sizeof(float));
         copy_gm_to_ub(cosine.ptr(), cs + first * 64, rows, 64, 64 * sizeof(float));
