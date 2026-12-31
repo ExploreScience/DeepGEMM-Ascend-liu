@@ -20,6 +20,7 @@
 #include "apis/index_prolog.hpp"
 #include "apis/index_prolog_mqa_logits_topk.hpp"
 #include "apis/index_prolog_paged_mqa_logits_topk.hpp"
+#include "apis/mega_full_index_decode_c2.hpp"
 #include "apis/index_qw_sparse_mqa_topk.hpp"
 #include "apis/index_qw_paged_sparse_mqa_topk.hpp"
 #include "apis/experimental.hpp"
@@ -57,6 +58,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::index_prolog::register_apis(m);
     deep_gemm::index_prolog::register_dense_topk(m);
     deep_gemm::index_prolog::register_paged_topk(m);
+    deep_gemm::index_prolog::register_decode_c2(m);
     deep_gemm::qw_sparse::register_apis(m);
     deep_gemm::qw_paged_sparse::register_apis(m);
     deep_jit::register_python_api(m, deep_gemm::jit);

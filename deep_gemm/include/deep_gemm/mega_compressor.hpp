@@ -421,10 +421,7 @@ __simt_vf__ __aicore__ __launch_bounds__(512) inline void c1_warp(
 #endif
 
 template <uint32_t Hidden, uint32_t Cores, uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool IndexBF16 = false>
-__global__ __mix__(1, 2) void mega_compressor_impl(LaunchArgs) {
-    asc_init();
-    const auto& launch_args = get_replicated_args<LaunchArgs>();
-    const auto& a = launch_args.kv;
+__aicore__ __forceinline__ void run_c1(const Args& a) {
     static_assert(Ratio == 1);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     if constexpr (Hidden == 5120 && Ratio == 1 && Cores == 32 && RotaryDim == 64 && !Neox && RecordBytes == 288) {
@@ -473,6 +470,13 @@ __global__ __mix__(1, 2) void mega_compressor_impl(LaunchArgs) {
     }
 #endif
     run_generic_kv<Hidden, Cores, Ratio, RecordBytes, RotaryDim, Neox>(a);
+}
+
+template <uint32_t Hidden, uint32_t Cores, uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool IndexBF16 = false>
+__global__ __mix__(1, 2) void mega_compressor_impl(LaunchArgs) {
+    asc_init();
+    const auto& launch_args = get_replicated_args<LaunchArgs>();
+    run_c1<Hidden, Cores, Ratio, RecordBytes, RotaryDim, Neox, IndexBF16>(launch_args.kv);
 }
 
 } // namespace deep_gemm::mega_compressor

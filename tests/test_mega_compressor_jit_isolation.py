@@ -26,6 +26,29 @@ def dependencies(entry):
 
 
 class CompressorJitIsolation(unittest.TestCase):
+    def test_fixed_index_dependencies(self):
+        for name in ("decode_c1", "prefill_c1", "prefill_c2"):
+            with self.subTest(name=name):
+                deps = dependencies(f"mega_full_index_{name}.hpp")
+                self.assertIn("mega_full_index_paged.hpp", deps)
+                self.assertNotIn("mega_full_index_decode_c2.hpp", deps)
+                self.assertNotIn("mega_compressor_decode_c2.hpp", deps)
+                expected = "mega_compressor_prefill_c2.hpp" if name.endswith("c2") else "mega_compressor.hpp"
+                self.assertIn(expected, deps)
+                self.assertEqual("mega_compressor_prefill_c2.hpp" in deps, name.endswith("c2"))
+
+    def test_full_index_decode_c2_dependencies(self):
+        entry = 'mega_full_index_decode_c2.hpp'
+        fused = dependencies(entry)
+        self.assertTrue({
+            'mega_compressor_project_b16.hpp', 'simd/mega_compressor_decode_b16.hpp',
+            'index_prolog_mqa.hpp', 'mqa_logits.hpp',
+        } <= fused)
+        self.assertNotIn('mega_compressor_prefill.hpp', fused)
+        for original in ('mega_compressor_prefill_c2.hpp', 'mega_compressor_decode_c2.hpp',
+                         'index_prolog_paged_mqa_logits_topk.hpp'):
+            self.assertNotIn(entry, dependencies(original))
+
     def test_c2_private_headers_are_disjoint(self):
         prefill = dependencies('mega_compressor_prefill_c2.hpp')
         decode = dependencies('mega_compressor_decode_c2.hpp')

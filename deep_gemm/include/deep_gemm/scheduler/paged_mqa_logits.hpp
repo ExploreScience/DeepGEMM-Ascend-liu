@@ -31,11 +31,26 @@ __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_
 }
 
 template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kPageSizeValue, uint32_t kNumHeads,
+#if defined(DG_V6_YOCO_SPLIT)
+          bool kWholeRows = false, bool Tail = false>
+#else
           bool kWholeRows = false>
+#endif
 struct PagedMQALogitsScheduler {
     static constexpr uint32_t kPageSize = kPageSizeValue;
 
     uint32_t num_q_tokens;
+#if defined(DG_V6_YOCO_SPLIT)
+    uint32_t v6main=0xffffffffu, v6parts=0, v6core=0;
+    bool pending=false;
+    __gm__ uint16_t* v6work=nullptr;
+    __aicore__ bool split(uint32_t r) const {
+        return r>=v6main && r<num_q_tokens && get_kv_token_end(r)>=8192;
+    }
+    __aicore__ __gm__ uint16_t* scratch(uint32_t r) const {
+        return v6work + (r-v6main)*24576;
+    }
+#endif
     __gm__ uint32_t* context_lens;
     __gm__ uint32_t* indices;
     __gm__ uint32_t* block_table;
@@ -53,7 +68,11 @@ struct PagedMQALogitsScheduler {
         uint32_t core_id, uint32_t num_q_tokens,
         __gm__ uint32_t* context_lens, __gm__ uint32_t* indices,
         __gm__ uint32_t* metadata, __gm__ uint32_t* block_table,
+#if defined(DG_V6_YOCO_SPLIT)
+        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes, uint32_t max_context_len = 0, __gm__ uint16_t* work=nullptr
+#else
         uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes, uint32_t max_context_len = 0
+#endif
     ):
         num_q_tokens(num_q_tokens),
         context_lens(context_lens),
@@ -62,6 +81,20 @@ struct PagedMQALogitsScheduler {
         block_table_row_stride(block_table_row_stride),
         kv_page_stride_bytes(kv_page_stride_bytes), max_context_len(max_context_len) {
         if constexpr (kWholeRows) {
+#if defined(DG_V6_YOCO_SPLIT)
+            if constexpr (Tail) {
+                if (work && max_context_len<=131072 && (num_q_tokens==135 || num_q_tokens==268 || num_q_tokens==269)) {
+                    v6work=work;
+                    v6main=num_q_tokens/32*32;
+                    v6core=core_id;
+                    v6parts=num_q_tokens==135?4u:2u;
+                    pending=core_id/v6parts < num_q_tokens-v6main;
+                    q_token_idx=core_id*(v6main/32);
+                    end_q_token_idx=q_token_idx+v6main/32;
+                    return;
+                }
+            }
+#endif
             // Keep every KV tile for a query on one AIC and its two vector subcores.
             q_token_idx = static_cast<uint64_t>(num_q_tokens) * core_id / get_block_num();
             end_q_token_idx = static_cast<uint64_t>(num_q_tokens) * (core_id + 1) / get_block_num();
@@ -97,6 +130,24 @@ struct PagedMQALogitsScheduler {
                 q_block_idx = kv_token_base = 0;
                 num_kv_splits = ceil_div(length, SPLIT_KV);
                 return true;
+#if defined(DG_V6_YOCO_SPLIT)
+            }
+            if constexpr (Tail) {
+                if (pending) {
+                    pending=false;
+                    const auto row=v6main+v6core/v6parts;
+                    const auto len=get_kv_token_end(row);
+                    const auto part=v6core%v6parts;
+                    if (!len || (len<8192 && part)) return false;
+                    const auto n=ceil_div(len,512u);
+                    request={row,1,len,1};
+                    q_block_idx=0;
+                    const auto begin=part*n/v6parts;
+                    kv_token_base=begin*512;
+                    num_kv_splits=len<8192?n:(part+1)*n/v6parts-begin+(part!=0);
+                    return true;
+                }
+#endif
             }
             return false;
         }
@@ -145,6 +196,12 @@ struct PagedMQALogitsScheduler {
         return num_q_tokens * kNumHeads;
     }
     __aicore__ uint32_t get_kv_token_offset(uint32_t kv_token_base, uint32_t split_idx) const {
+#if defined(DG_V6_YOCO_SPLIT)
+        if constexpr (Tail) {
+            // A nonzero shard replays tile zero just for the two BF16 seed keys.
+            if (kv_token_base) return split_idx?kv_token_base+(split_idx-1)*SPLIT_KV:0;
+        }
+#endif
         return kv_token_base + split_idx * SPLIT_KV;
     }
     __aicore__ uint32_t get_num_kv_block_tokens(uint32_t kv_token_base, uint32_t split_idx) const {
