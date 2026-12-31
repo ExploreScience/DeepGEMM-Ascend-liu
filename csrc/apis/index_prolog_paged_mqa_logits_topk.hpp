@@ -17,7 +17,28 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
     bool use_ascend_kv_layout, bool sorted_index,
     const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size,
     const mega_compressor::Prepared* compressor, uint32_t fixed_ratio = 0, bool prefer_lower_index = false,
-    const torch::Tensor* dense_k = nullptr, const torch::Tensor* dense_sf = nullptr, bool nonpaged_mqa = false) {
+    const torch::Tensor* dense_k = nullptr, const torch::Tensor* dense_sf = nullptr, bool nonpaged_mqa = false,
+    const LinearCache& linear = std::nullopt) {
+    if (linear) {
+        DJ_HOST_ASSERT(compressor && !dense_k && fixed_ratio <= 1);
+        const auto& [keys, sf, starts, destinations] = *linear;
+        for (const auto& v : *linear) {
+            DJ_HOST_ASSERT(v.device() == qr.device() && v.is_contiguous());
+            for (const auto* src : {&index_k_cache, &block_table, &context_lens, &indices, &slots,
+                                    &positions, &x, &qr, &latent, &wk, &wqb, &ww, &norm_weight,
+                                    &cos_sin_cache, &descale_qr, &descale_wqb, &rope_sin, &rope_cos})
+                DJ_HOST_ASSERT(!v.is_alias_of(*src));
+            DJ_HOST_ASSERT(!candidate_blocks || !v.is_alias_of(*candidate_blocks));
+            for (const auto& other : *linear)
+                DJ_HOST_ASSERT(&other == &v || !v.is_alias_of(other));
+        }
+        DJ_HOST_ASSERT(keys.dim() == 2 && keys.size(1) == 64 && keys.scalar_type() == torch::kInt8);
+        DJ_HOST_ASSERT(keys.size(0) >= max_context_len && keys.size(0) <= INT32_MAX);
+        DJ_HOST_ASSERT(sf.sizes() == at::IntArrayRef({keys.size(0), 2}) && sf.scalar_type() == torch::kInt16);
+        DJ_HOST_ASSERT(starts.dim() == 1 && starts.numel() == qr.size(0) && starts.scalar_type() == torch::kInt);
+        DJ_HOST_ASSERT(destinations.dim() == 1 && destinations.numel() == latent.size(0) &&
+                       destinations.scalar_type() == torch::kInt);
+    }
     const auto device = qr.device();
     const bool meta = qr.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1);
@@ -80,7 +101,7 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
         launch_decode_c2(*compressor, a, wqb, ww, wk, norm_weight, cos_sin_cache, index_k_cache,
                          context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, block_topk ? 0u : mode,
                          softmax_scale, eps, max_context_len, fixed_ratio, t, candidate_blocks, candidate_block_size,
-                         block_topk, prefer_lower_index, dense_k, dense_sf, nonpaged_mqa);
+                         block_topk, prefer_lower_index, dense_k, dense_sf, nonpaged_mqa, linear);
         return {tokens, index_k_cache};
     }
     const auto code = std::format(R"(

@@ -342,9 +342,13 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(!kBoundedDense || ((kCandidateBlock || kGlobalIndices) && !kIsPaged && kRing && kCompact));
     static_assert(!kGlobalIndices || (kBoundedDense && kOnline));
     // For 64-token pages, let AIV prefetch scales in parallel with AIC KV loads during online selection.
+#if defined(DG_G6_LINEAR)
+    constexpr bool kDirectPageSF = kIsPaged;
+#else
     constexpr bool kDirectPageSF = kIsPaged && !kUseAscendKVLayout && kCompact && kIsFP4 &&
                                    kNumHeads == 32 && kHeadDim == 128 && SPLIT_KV == 512 &&
                                    !(kPageSize == 64 && kOnline && !kPrefix64);
+#endif
     constexpr bool kVectorPageSF = kIsPaged && !kUseAscendKVLayout && !kDirectPageSF;
     static_assert(kNumKVStages % 2 == 0, "Alternating SF ownership requires an even stage count");
     static_assert(SPLIT_KV == 256 or SPLIT_KV == 512, "Unsupported MQA KV tile");
@@ -667,7 +671,9 @@ __aicore__ inline void mqa_logits_core_impl(
             asc_sync_wait(PIPE_MTE1, PIPE_M, q_ready_event_idx);
             for (uint32_t kv_split_idx = 0; kv_split_idx < num_kv_splits; ++ kv_split_idx) {
                 constexpr bool dense_input =
-#if defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
+#if defined(DG_G6_LINEAR)
+                    kIsPaged;
+#elif defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
                     kHistory;
 #else
                     false;
@@ -707,11 +713,16 @@ __aicore__ inline void mqa_logits_core_impl(
                 } else {
                     fill_mn_tail_block(l1kv[kv_stage_idx], actual_kv, issued_n);
                 }
-#if defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
+#if defined(DG_G6_LINEAR) || (defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR))
                 if constexpr (dense_input) {
                     static_assert(kDirectPageSF && kHeadDim == 128);
+#if defined(DG_G6_LINEAR)
+                    const auto& aux = get_replicated_args<index_prolog::LinearIndexArgs>();
+                    const uint64_t off = uint64_t(reinterpret_cast<__gm__ uint32_t*>(aux.starts)[q_base]) + kv_idx;
+#else
                     const auto& aux = get_replicated_args<index_prolog::DenseC2Args>();
                     const uint64_t off = uint64_t(scheduler.indices[q_base]) + kv_idx;
+#endif
                     const gm_ptr<qk_dtype_t, Major::K> data_plane(64, aux.dense_k + off * 64);
                     const gm_ptr<int16_t, Major::K> scale_plane(kSFPairs, aux.dense_sf + off * 4);
                     if (off + actual_kv <= aux.capacity) {
@@ -1487,7 +1498,9 @@ __aicore__ inline void mqa_logits_core_impl(
                     kv_idx = scheduler.get_kv_token_offset(kv_token_base, kv_split_idx);
                     actual_kv = scheduler.get_num_kv_block_tokens(kv_token_base, kv_split_idx);
                     issued_n = aligned(actual_kv, kNumVecElems);
-#if defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
+#if defined(DG_G6_LINEAR)
+                    if constexpr (false) {
+#elif defined(DG_G6_DENSE) && !defined(DG_G7_MIRROR)
                     if constexpr (kIsPaged && !kHistory) {
 #else
                     if constexpr (kIsPaged) {

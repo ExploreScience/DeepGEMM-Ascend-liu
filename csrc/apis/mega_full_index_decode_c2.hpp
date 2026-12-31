@@ -31,7 +31,7 @@ static std::pair<torch::Tensor, torch::Tensor> decode_c2(
     const torch::Tensor& state_block_table, const torch::Tensor& valid_token_mask, float norm_eps,
     float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
     const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
-    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta) {
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta, const LinearCache& linear) {
     DJ_HOST_ASSERT(x.sizes() == at::IntArrayRef({96, 5120}) && x.is_contiguous() &&
                    qr.dim() == 2 && qr.size(0) == 96 && topk == 512);
     DJ_HOST_ASSERT(cmp_kv_cache.dim() == 4 && cmp_kv_cache.size(3) == 288 &&
@@ -58,7 +58,7 @@ static std::pair<torch::Tensor, torch::Tensor> decode_c2(
     const auto result = paged_topk_impl(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
-        block_table, max_context_len, indices, topk, schedule_meta, false, true, std::nullopt, 0, &cmp);
+        block_table, max_context_len, indices, topk, schedule_meta, false, true, std::nullopt, 0, &cmp, 0, false, nullptr, nullptr, false, linear);
     return {result.first, cmp.output};
 }
 
@@ -77,7 +77,8 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
     uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
     uint32_t candidate_block_size, bool prefer_lower_index,
-    const torch::Tensor* dense_k, const torch::Tensor* dense_sf, bool nonpaged_mqa = false) {
+    const torch::Tensor* dense_k, const torch::Tensor* dense_sf, bool nonpaged_mqa = false,
+    const LinearCache& linear = std::nullopt) {
     DJ_HOST_ASSERT(!prefer_lower_index || (Prefill && Ratio == 2));
     DJ_HOST_ASSERT(Ratio == 1 || (!kv_hidden && !candidate_blocks && !candidate_block_size));
     const auto& source = kv_hidden ? *kv_hidden : x;
@@ -153,7 +154,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
         block_table, max_context_len, indices, topk, schedule_meta, false, true, candidate_blocks, candidate_block_size,
-        &cmp, Ratio, prefer_lower_index, dense_k, dense_sf, nonpaged_mqa);
+        &cmp, Ratio, prefer_lower_index, dense_k, dense_sf, nonpaged_mqa, linear);
     return {result.first, cmp.output};
 }
 
@@ -171,14 +172,14 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed(
     const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
     uint32_t topk, const std::optional<torch::Tensor>& schedule_meta,
     const std::optional<torch::Tensor>& kv_hidden, const std::optional<torch::Tensor>& candidate_blocks,
-    uint32_t candidate_block_size, bool prefer_lower_index) {
+    uint32_t candidate_block_size, bool prefer_lower_index, const LinearCache& linear) {
     return full_index_fixed_impl<Prefill, Ratio>(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin,
         rope_cos, wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache,
         wkv, wgate, state_cache, cmp_norm_weight, start_pos, cmp_cos_sin_cache, cmp_kv_cache,
         state_block_table, cu_seqlens, cu_compressed_seqlens, norm_eps, softmax_scale, eps, is_neox,
         context_lens, block_table, max_context_len, indices, topk, schedule_meta, kv_hidden,
-        candidate_blocks, candidate_block_size, prefer_lower_index, nullptr, nullptr);
+        candidate_blocks, candidate_block_size, prefer_lower_index, nullptr, nullptr, false, linear);
 }
 
 template <bool NonPagedMQA>
@@ -226,7 +227,7 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("valid_token_mask"), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
           py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
-          py::arg("schedule_meta") = py::none());
+          py::arg("schedule_meta") = py::none(), py::arg("_linear") = py::none());
     m.attr("mega_full_index_decode_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_yoco") = true;
@@ -246,7 +247,7 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
           py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
           py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
-          py::arg("prefer_lower_index") = false);
+          py::arg("prefer_lower_index") = false, py::arg("_linear") = py::none());
     };
     bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
     bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);

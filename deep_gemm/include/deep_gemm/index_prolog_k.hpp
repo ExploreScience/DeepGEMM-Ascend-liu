@@ -194,9 +194,22 @@ __aicore__ inline void project_and_store(
             const uint32_t first = Rows < 32 ? row : row + sub * half;
             const uint32_t live = first < tokens ? min(half, tokens - first) : 0;
             const uint32_t stop = first + live, tail = stop < tokens ? tokens - stop : 0;
+#if defined(DG_G6_LINEAR)
+            bool bulk = false;
+            uint32_t base_row = 0;
+            constexpr ub_ptr<uint32_t> mirror_rows(1, 32, packed_scale.offset(1));
+            static_assert(!PackTile || Rows != 64 || mirror_rows.offset(1) <= 208 * 1024);
+#endif
             bool linear = false;
             bool all_valid = true;
             if (live) {
+#if defined(DG_G6_LINEAR)
+                if constexpr (PrefillC2 && PackTile && Rows == 64 && Dr == 64) {
+                    const auto& aux = get_replicated_args<index_prolog::LinearIndexArgs>();
+                    asc_copy_gm2ub_align(mirror_rows.ptr(), reinterpret_cast<__gm__ uint32_t*>(aux.slots) + first,
+                                         live * sizeof(uint32_t));
+                }
+#endif
                 asc_copy_gm2ub_align(local.ptr(), slots + first, live * sizeof(int32_t));
                 asc_copy_gm2ub_align(pos.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(positions + first),
                                      live * sizeof(Pos));
@@ -211,10 +224,20 @@ __aicore__ inline void project_and_store(
                     if (live == 32 && !(dest & 31u) && dest < max_slot && max_slot - dest >= 32 &&
                         page_size % 32 == 0 && trig_stride == Dr) {
                         const uint64_t start = uint64_t(pos.ptr()[0]);
+#if defined(DG_G6_LINEAR)
+                        const auto& aux = get_replicated_args<index_prolog::LinearIndexArgs>();
+                        const auto* dst = mirror_rows.ptr();
+                        base_row = dst[0];
+                        uint32_t valid = base_row < aux.capacity && aux.capacity - base_row >= 32;
+#endif
                         uint32_t ok = 1;
                         #pragma unroll 8
-                        for (uint32_t i = 1; i < 32; ++i)
+                        for (uint32_t i = 1; i < 32; ++i) {
+#if defined(DG_G6_LINEAR)
+                            valid &= dst[i] == base_row + i;
+#endif
                             ok &= (uint32_t(local.ptr()[i]) == dest + i) & (uint64_t(pos.ptr()[i]) == start + i);
+                        }
                         if (ok) {
                             asc_copy_gm2ub_align(table.ptr(), cos_sin + start * Dr, half * Dr * sizeof(float));
                             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -226,6 +249,9 @@ __aicore__ inline void project_and_store(
                                 asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
                                 linear = collision.ptr()[0] == 0;
                             }
+#if defined(DG_G6_LINEAR)
+                            bulk = linear && valid;
+#endif
                         }
                     }
                 }
@@ -281,6 +307,26 @@ __aicore__ inline void project_and_store(
                 asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
                 asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
                 asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+#if defined(DG_G6_LINEAR)
+                // Use logical destinations even for fragmented physical pages and compact Q.
+                const auto& mirror = get_replicated_args<index_prolog::LinearIndexArgs>();
+                // Reuse the paged scale pack only for a complete, collision-free
+                // run. A physical run alone cannot certify the mirror layout.
+                if (bulk) {
+                    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(mirror.dense_k) + 64ull * base_row,
+                                         data.ptr(), 1, 32 * 64, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                } else {
+                    for (uint32_t j = 0; j < live; ++j) {
+                        const uint32_t dst = reinterpret_cast<__gm__ uint32_t*>(mirror.slots)[first + j];
+                        if (dst < mirror.capacity && uint32_t(local.ptr()[j]) < max_slot) {
+                            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(mirror.dense_k) + 64ull * dst,
+                                                 data.ptr() + j * 64, 1, 64, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(mirror.dense_sf) + 4ull * dst,
+                                                 scales.ptr() + j * 32, 1, 4, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                        }
+                    }
+                }
+#endif
 #if defined(DG_G6_DENSE)
                 // The new rows own disjoint suffixes. Their logical positions
                 // are compressed already. Physical cache slots are unrelated.
@@ -358,10 +404,20 @@ __aicore__ inline void project_and_store(
                             // Publish all scales with one DMA. Rewriting one 32-byte
                             // slot while a previous MTE3 read is pending races.
                             static_assert(half <= 64);
+#if defined(DG_G6_LINEAR)
+                            #pragma unroll 8
+#endif
                             for (uint32_t i = 0; i < live; ++i)
                                 packed_scale.ptr()[i] = scales.ptr<uint32_t>()[i * 8];
                             asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID1);
                             asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID1);
+#if defined(DG_G6_LINEAR)
+                            if (bulk) {
+                                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(mirror.dense_sf) + 4ull * base_row,
+                                                     reinterpret_cast<__ubuf__ uint8_t*>(packed_scale.ptr()),
+                                                     1, 32 * 4, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+                            }
+#endif
 #if defined(DG_G6_DENSE)
                             if constexpr (PrefillC2 && PackTile && Rows == 64) {
                                 if (dense_run) {

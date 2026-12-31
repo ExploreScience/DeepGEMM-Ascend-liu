@@ -12,4 +12,12 @@ struct DenseC2Args {
 };
 static_assert(sizeof(DenseC2Args) <= 512);
 
+// Persistent, request-major mirror for C1 and NextN C2.
+struct LinearIndexArgs {
+    DecodeC2Args base;
+    uintptr_t dense_k, dense_sf, starts, slots;
+    uint32_t capacity;
+};
+static_assert(sizeof(LinearIndexArgs) <= 512);
+
 } // namespace deep_gemm::index_prolog

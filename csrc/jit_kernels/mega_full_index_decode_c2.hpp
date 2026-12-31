@@ -7,6 +7,8 @@
 
 namespace deep_gemm::index_prolog {
 
+using LinearCache = std::optional<std::array<torch::Tensor, 4>>;
+
 static void launch_decode_c2(
     const mega_compressor::Prepared& compressor, const ipqw::Prepared& a,
     const torch::Tensor& wqb, const torch::Tensor& ww, const torch::Tensor& wk,
@@ -15,7 +17,8 @@ static void launch_decode_c2(
     const torch::Tensor& tokens, Plan schedule, bool nz, bool neox, uint32_t page, uint32_t mode,
     float scale, double eps, uint32_t max_len, uint32_t fixed_ratio, uint32_t tokens_in,
     const std::optional<torch::Tensor>& candidates, uint32_t candidate_block_size, uint32_t block_topk,
-    bool prefer_lower_index, const torch::Tensor* dense_k, const torch::Tensor* dense_sf, bool nonpaged_mqa) {
+    bool prefer_lower_index, const torch::Tensor* dense_k, const torch::Tensor* dense_sf, bool nonpaged_mqa,
+    const LinearCache& linear) {
     const bool compact_query = fixed_ratio == 1 && compressor.params.kv.out_rows == 4096 && tokens_in < 4096;
     const bool prefill = tokens_in == 4096 || compact_query;
     if (dense_k)
@@ -23,7 +26,7 @@ static void launch_decode_c2(
                        page == 64 && mode == 2 && trig.size(1) == 64 &&
                        prefer_lower_index && !candidate_block_size && max_len <= 65536u);
     DJ_HOST_ASSERT(!nonpaged_mqa || dense_k);
-    const auto name = nonpaged_mqa ? "mega_full_index_prefill_c2_nonpaged" :
+    const auto entry = nonpaged_mqa ? "mega_full_index_prefill_c2_nonpaged" :
                       dense_k ? "mega_full_index_prefill_c2_dense" :
                       !fixed_ratio ? "mega_full_index_decode_c2" :
                       compact_query ? "mega_full_index_prefill_c1_yoco" :
@@ -52,15 +55,20 @@ static void launch_decode_c2(
                             candidate_block_size == 8 && block_topk == 2048 &&
                             max_len > 16384 && max_len <= 131072 &&
                             (tokens_in == 135 || tokens_in == 268 || tokens_in == 269);
+    const std::string image = linear ? std::string(entry) + "_nonpaged" : entry;
+    const auto name = image.c_str();
     auto code = std::format(R"(
 #include <deep_gemm/{}.hpp>
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::index_prolog::{}<
         {}, {}, {}, {}, {}, {}, {}{}>);
 }}
-)", name, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
+)", entry, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
     candidate_block_size ? std::format(", {}{}", prefill ? (short_c1 ? "true, " : "false, ") : "", candidate_block_size)
                          : ((short_c1 || prefer_lower_index) ? ", true" : ""));
+    if (linear)
+        code.insert(0, std::format("#define DG_G6_LINEAR 1\n#define {} {}\n"
+                                   "#include <deep_gemm/layout/mega_full_index_dense_c2.hpp>\n", entry, name));
     if (split_tail)
         code.insert(0, "#define DG_V6_YOCO_SPLIT 1\n");
     // Short Decode C1 fits every block ID in the output. Use a separate
@@ -98,6 +106,12 @@ static void __instantiate() {{
         .scale = scale, .eps_hi = hi, .eps_lo = static_cast<float>(eps - hi),
         .candidates = candidates ? addr(*candidates) : 0, .block_topk = block_topk, .query_rows = tokens_in};
     // Mixed SIMT/VF has a 224 KiB ceiling, including compiler-reserved storage.
+    if (linear) {
+        const auto& [keys, sf, starts, slots] = *linear;
+        const LinearIndexArgs record{args, addr(keys), addr(sf), addr(starts), addr(slots), uint32_t(keys.size(0))};
+        launch_replicated(kernel, {.stream = compressor.stream, .num_blocks = 32, .num_ubuf_bytes = 208 * 1024}, record);
+        return;
+    }
     if (dense_k) {
         const DenseC2Args dense{args, addr(*dense_k), addr(*dense_sf), uint32_t(dense_k->size(0))};
         launch_replicated(kernel, {.stream = compressor.stream, .num_blocks = 32, .num_ubuf_bytes = 208 * 1024}, dense);
