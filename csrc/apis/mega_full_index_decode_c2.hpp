@@ -350,48 +350,82 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
     m.attr("mega_full_index_prefill_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_yoco") = true;
     m.attr("mega_full_index_prefill_c2_tie_break") = true;
-    const auto bind = [&](const char* name, auto fn) {
-        m.def(name, fn, "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV. "
-                        "Prefill C2 only: prefer_lower_index=True resolves ties by logical index "
-                        "like local dense MQA TopK. The default retains DeepSelect page order.",
-              py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
-          py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
-          py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
-          py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate") = py::none(),
-          py::arg("state_cache") = py::none(), py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(),
-          py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(),
-          py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+
+    // Keep binding names and function pointers explicit for scripts/generate_pyi.py.
+    m.def("mega_full_index_decode_c1", &full_index_fixed<false, 1>,
+          "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV. Prefill C2 only: prefer_lower_index=True resolves ties by logical index like local dense MQA TopK. The default retains DeepSelect page order.",
+          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"), py::arg("descale_qr"),
+          py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"), py::arg("wk"), py::arg("norm_weight"),
+          py::arg("positions"), py::arg("cos_sin_cache"), py::arg("slots"), py::arg("index_k_cache"),
+          py::arg("wkv"), py::arg("wgate") = py::none(), py::arg("state_cache") = py::none(),
+          py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(), py::arg("cmp_cos_sin_cache"),
+          py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(), py::arg("cu_seqlens") = py::none(),
+          py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
           py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
           py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
           py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
           py::arg("prefer_lower_index") = false, py::arg("_linear") = py::none());
-    };
-    bind("mega_full_index_decode_c1", &full_index_fixed<false, 1>);
-    bind("mega_full_index_prefill_c1", &full_index_fixed<true, 1>);
-    bind("mega_full_index_prefill_c2", &full_index_fixed<true, 2>);
+    m.def("mega_full_index_prefill_c1", &full_index_fixed<true, 1>,
+          "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV. Prefill C2 only: prefer_lower_index=True resolves ties by logical index like local dense MQA TopK. The default retains DeepSelect page order.",
+          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"), py::arg("descale_qr"),
+          py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"), py::arg("wk"), py::arg("norm_weight"),
+          py::arg("positions"), py::arg("cos_sin_cache"), py::arg("slots"), py::arg("index_k_cache"),
+          py::arg("wkv"), py::arg("wgate") = py::none(), py::arg("state_cache") = py::none(),
+          py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(), py::arg("cmp_cos_sin_cache"),
+          py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(), py::arg("cu_seqlens") = py::none(),
+          py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("prefer_lower_index") = false, py::arg("_linear") = py::none());
+    m.def("mega_full_index_prefill_c2", &full_index_fixed<true, 2>,
+          "Fixed paged five-way index. Returns logical TopK and pre-RoPE KV. Prefill C2 only: prefer_lower_index=True resolves ties by logical index like local dense MQA TopK. The default retains DeepSelect page order.",
+          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"), py::arg("descale_qr"),
+          py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"), py::arg("wk"), py::arg("norm_weight"),
+          py::arg("positions"), py::arg("cos_sin_cache"), py::arg("slots"), py::arg("index_k_cache"),
+          py::arg("wkv"), py::arg("wgate") = py::none(), py::arg("state_cache") = py::none(),
+          py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(), py::arg("cmp_cos_sin_cache"),
+          py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(), py::arg("cu_seqlens") = py::none(),
+          py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("prefer_lower_index") = false, py::arg("_linear") = py::none());
+
     // Both producers materialize continuous K and scale. Only the MQA read path differs.
-    auto bind_shared = [&](const char* name, auto fn, const char* doc) {
-        m.def(name, fn, doc,
-              py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"),
-              py::arg("descale_qr"), py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"),
-              py::arg("wk"), py::arg("norm_weight"), py::arg("positions"), py::arg("cos_sin_cache"),
-              py::arg("slots"), py::arg("index_k_cache"), py::arg("wkv"), py::arg("wgate") = py::none(),
-              py::arg("state_cache") = py::none(), py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(),
-              py::arg("cmp_cos_sin_cache"), py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(),
-              py::arg("cu_seqlens") = py::none(), py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
-              py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
-              py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
-              py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
-              py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
-              py::arg("prefer_lower_index") = true, py::arg("dense_k"), py::arg("dense_sf"),
-              py::arg("raw_positions") = false);
-    };
-    bind_shared("mega_full_index_prefill_c2_dense", &full_index_dense<false>,
-                "Paged MQA with shared K output. Provide disjoint dense_k and dense_sf output buffers.");
-    bind_shared("mega_full_index_prefill_c2_nonpaged", &full_index_dense<true>,
-                "Continuous MQA with shared K output. Use cumulative compressed offsets in indices. "
-                "Provide disjoint dense_k and dense_sf output buffers for all requests.");
+    m.def("mega_full_index_prefill_c2_dense", &full_index_dense<false>,
+          "Paged MQA with shared K output. Provide disjoint dense_k and dense_sf output buffers.",
+          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"), py::arg("descale_qr"),
+          py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"), py::arg("wk"), py::arg("norm_weight"),
+          py::arg("positions"), py::arg("cos_sin_cache"), py::arg("slots"), py::arg("index_k_cache"),
+          py::arg("wkv"), py::arg("wgate") = py::none(), py::arg("state_cache") = py::none(),
+          py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(), py::arg("cmp_cos_sin_cache"),
+          py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(), py::arg("cu_seqlens") = py::none(),
+          py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("prefer_lower_index") = true, py::arg("dense_k"), py::arg("dense_sf"),
+          py::arg("raw_positions") = false);
+    m.def("mega_full_index_prefill_c2_nonpaged", &full_index_dense<true>,
+          "Continuous MQA with shared K output. Use cumulative compressed offsets in indices. Provide disjoint dense_k and dense_sf output buffers for all requests.",
+          py::kw_only(), py::arg("x"), py::arg("qr"), py::arg("wqb"), py::arg("ww"), py::arg("descale_qr"),
+          py::arg("descale_wqb"), py::arg("rope_sin"), py::arg("rope_cos"), py::arg("wk"), py::arg("norm_weight"),
+          py::arg("positions"), py::arg("cos_sin_cache"), py::arg("slots"), py::arg("index_k_cache"),
+          py::arg("wkv"), py::arg("wgate") = py::none(), py::arg("state_cache") = py::none(),
+          py::arg("cmp_norm_weight"), py::arg("start_pos") = py::none(), py::arg("cmp_cos_sin_cache"),
+          py::arg("cmp_kv_cache"), py::arg("state_block_table") = py::none(), py::arg("cu_seqlens") = py::none(),
+          py::arg("cu_compressed_seqlens") = py::none(), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
+          py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
+          py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
+          py::arg("schedule_meta") = py::none(), py::arg("kv_hidden") = py::none(),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0,
+          py::arg("prefer_lower_index") = true, py::arg("dense_k"), py::arg("dense_sf"),
+          py::arg("raw_positions") = false);
 }
 
 } // namespace deep_gemm::index_prolog
