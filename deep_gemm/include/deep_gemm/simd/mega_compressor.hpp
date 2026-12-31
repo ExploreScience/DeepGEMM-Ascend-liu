@@ -212,13 +212,34 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void epilogue_
     if constexpr (Compact && Ratio == 2)
         partition_prefill<Ratio>(a, first_request, num_vectors, shard, shards);
     for (uint32_t b = first_request; b < a->batch; b += num_vectors) {
+#if defined(DG_MFI_GROUP_C2) && DG_MFI_GROUP_C2
+        // The physical graph bucket may include padding and partial requests.
+        // Each state ID owns one consecutive run. Assign it to the vector for
+        // its first row, so reads of the preceding ring slot precede all writes.
+        const auto valid = reinterpret_cast<__gm__ const uint8_t*>(a->used);
+        const auto block_ids = reinterpret_cast<__gm__ const int32_t*>(a->blocks);
+        const uint32_t begin = b;
+        if (!valid[b]) {
+            auto dst = reinterpret_cast<__gm__ bfloat16_t*>(a->out) + uint64_t(b) * kHeadDim;
+            for (uint32_t c = thread; c < kHeadDim; c += kEpilogueThreads)
+                dst[c] = __float2bfloat16_rn(0.f);
+            continue;
+        }
+        if (b && valid[b - 1] && block_ids[b - 1] == block_ids[b])
+            continue;
+        uint32_t end = begin + 1;
+        while (end < a->tokens && valid[end] && block_ids[end] == block_ids[begin])
+            ++end;
+        const uint32_t used = end - begin;
+#else
         const uint32_t begin = cu ? uint32_t(cu[b]) : b * (a->tokens / a->batch);
         const uint32_t end = cu ? uint32_t(cu[b + 1]) : (b + 1) * (a->tokens / a->batch);
+        const uint32_t used = a->used ? uint32_t(reinterpret_cast<__gm__ const int32_t*>(a->used)[b]) : end - begin;
+#endif
         const uint32_t out_begin = cu_out ? uint32_t(cu_out[b]) : begin;
         const uint32_t out_end = cu_out ? uint32_t(cu_out[b + 1]) : end;
         if (end < begin || end > a->tokens || out_end < out_begin || out_end > a->out_rows)
             continue;
-        const uint32_t used = a->used ? uint32_t(reinterpret_cast<__gm__ const int32_t*>(a->used)[b]) : end - begin;
         const int32_t start0 = request_start(a, b);
         if (used > end - begin || start0 < 0)
             continue;

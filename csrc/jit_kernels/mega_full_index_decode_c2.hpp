@@ -26,7 +26,9 @@ static void launch_decode_c2(
                        page == 64 && mode == 2 && trig.size(1) == 64 &&
                        prefer_lower_index && !candidate_block_size && max_len <= 65536u);
     DJ_HOST_ASSERT(!nonpaged_mqa || dense_k);
-    const auto entry = nonpaged_mqa ? "mega_full_index_prefill_c2_nonpaged" :
+    const bool grouped = !prefill && (tokens_in != 96 || compressor.params.kv.blocks_per_token == 3);
+    const auto entry = grouped ? "mega_full_index_decode_grouped" :
+                       nonpaged_mqa ? "mega_full_index_prefill_c2_nonpaged" :
                       dense_k ? "mega_full_index_prefill_c2_dense" :
                       !fixed_ratio ? "mega_full_index_decode_c2" :
                       compact_query ? "mega_full_index_prefill_c1_yoco" :
@@ -55,7 +57,9 @@ static void launch_decode_c2(
                             candidate_block_size == 8 && block_topk == 2048 &&
                             max_len > 16384 && max_len <= 131072 &&
                             (tokens_in == 135 || tokens_in == 268 || tokens_in == 269);
-    const std::string image = linear ? std::string(entry) + "_nonpaged" : entry;
+    const std::string image = grouped ? (fixed_ratio ? "mega_full_index_decode_c1_grouped"
+                                                     : "mega_full_index_decode_c2_grouped")
+                                      : linear ? std::string(entry) + "_nonpaged" : entry;
     const auto name = image.c_str();
     auto code = std::format(R"(
 #include <deep_gemm/{}.hpp>
@@ -66,6 +70,13 @@ static void __instantiate() {{
 )", entry, name, nz, bool(compressor.params.kv.pos64), trig.size(1), neox, schedule.rows, page, mode,
     candidate_block_size ? std::format(", {}{}", prefill ? (short_c1 ? "true, " : "false, ") : "", candidate_block_size)
                          : ((short_c1 || prefer_lower_index) ? ", true" : ""));
+    if (grouped) {
+        code.insert(0, std::format("#define {} {}\n", entry, name));
+        // Both constants participate in the JIT source key. Keep B16x6 isolated.
+        DJ_HOST_ASSERT(!linear && !dense_k && (fixed_ratio == 0 || fixed_ratio == 1));
+        code.insert(0, std::format("#define DG_MFI_DECODE_ROWS {}\n#define DG_MFI_GROUP_C2 {}\n",
+                                   tokens_in, fixed_ratio == 0 ? 1 : 0));
+    }
     if (linear)
         code.insert(0, std::format("#define DG_G6_LINEAR 1\n#define {} {}\n"
                                    "#include <deep_gemm/layout/mega_full_index_dense_c2.hpp>\n", entry, name));

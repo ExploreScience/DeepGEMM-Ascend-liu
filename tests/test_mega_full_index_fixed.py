@@ -175,10 +175,10 @@ def test_prefill_c1_compact_candidate_rows(dg, kept, length, width, ties):
 
 @torch.inference_mode()
 def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None, kept=None, *,
-                      empty_rows=(), prefer_lower_index=False, raw_positions=False):
+                      empty_rows=(), prefer_lower_index=False, raw_positions=False, decode_rows=96):
     prefill = path.startswith("prefill")
     ratio = 2 if path.endswith("c2") else 1
-    t = 4096 if prefill else 96
+    t = 4096 if prefill else decode_rows
     rows = t // ratio
     group = t // batch
     query_group = group if kept is None else kept
@@ -231,7 +231,7 @@ def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None,
         blocks = torch.full((queries, width), -9, device="npu", dtype=torch.int32)
         a.update(candidate_blocks=blocks, candidate_block_size=block)
     ref = dg.mega_compressor(
-        source if prefill else source.view(96, 1, 5120), c["wkv"], c.get("wgate"), state,
+        source if prefill else source.view(t, 1, 5120), c["wkv"], c.get("wgate"), state,
         c["cmp_norm_weight"], c.get("start_pos", cu[:-1] * group), a["positions"], a["slots"],
         trig, main, state_block_table=c.get("state_block_table"), cu_seqlens=c.get("cu_seqlens"),
         cu_compressed_seqlens=c.get("cu_compressed_seqlens", c.get("cu_seqlens")),
@@ -261,3 +261,9 @@ def check_fixed_index(dg, path, batch, length, page, ties=False, candidate=None,
         pairs.extend([(index, direct), (a["index_k_cache"], direct)])
     for actual, expected in pairs:
         torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("batch,width", [(54, 4), (56, 4), (64, 6)])
+def test_rc3_decode_c1_buckets(dg, batch, width):
+    check_fixed_index(dg, "decode_c1", batch, 8193, 128, candidate=(8, 1024),
+                      decode_rows=batch * width)

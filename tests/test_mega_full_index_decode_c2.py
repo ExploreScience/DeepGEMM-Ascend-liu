@@ -150,3 +150,47 @@ def test_decode_c2_shared_pages(dg):
     assert torch.equal(state, cmp["state_cache"])
     check_composition(dg, args, cmp)
     assert torch.equal(before[:, -64:], packed[:, -64:])
+
+
+@pytest.mark.parametrize("batch,width,padding", [(24, 4, 0), (54, 4, 0), (56, 4, 2), (64, 6, 0)])
+@torch.inference_mode()
+def test_rc3_decode_c2_buckets(dg, batch, width, padding):
+    # Independent BSH Compressor uses per-request metadata. The grouped kernel
+    # sees the flattened, per-token form, including masked graph padding.
+    t, length, page = batch * width, 8193, 64
+    args = inputs(dg, t, t, length, page, width, 512)[4]
+    del args["latent"]
+    args["x"] = args["x"][:t].contiguous()
+    gen = torch.Generator().manual_seed(7300 + t)
+    blocks = torch.arange(batch, dtype=torch.int32)
+    owner = blocks.repeat_interleave(width)
+    starts = 2 * length - width + blocks % 2
+    raw = starts.repeat_interleave(width) + torch.arange(t, dtype=torch.int32) % width
+    live = owner < batch - padding
+    emit = live & (raw % 2 == 1)
+    logical = raw // 2
+    slots = torch.full((t,), -1, dtype=torch.int32)
+    slots[emit] = args["block_table"].cpu()[emit, (logical[emit] // page).long()] * page + logical[emit] % page
+    angle = torch.randn(2 * length + 2, 32, generator=gen)
+    trig = torch.cat((angle.cos(), angle.sin()), 1).npu()
+    lens = torch.where(live, (raw + 1) // 2, 0).view(t, 1).int().npu()
+    args.update(positions=(2 * logical).npu(), slots=slots.npu(), cos_sin_cache=trig,
+                context_lens=lens, schedule_meta=dg.get_paged_mqa_logits_metadata(lens, 32, args["indices"]))
+    state = torch.randn(batch, 7, 2, 512, generator=gen).npu()
+    main = torch.full((args["index_k_cache"].size(0), page, 1, 288), 165, dtype=torch.uint8, device="npu")
+    index = args["index_k_cache"].clone()
+    kv, gate = [(torch.randn(512, 5120, generator=gen) * 0.01).bfloat16().npu() for _ in range(2)]
+    norm = torch.randn(512, generator=gen).bfloat16().npu()
+    actual_state, actual_main = state.clone(), main.clone()
+    latent = dg.mega_compressor(
+        args["x"].view(batch, width, 5120), kv, gate, state, norm, starts.npu(),
+        args["positions"], args["slots"], trig, main, state_block_table=blocks.npu(),
+        seqused=((blocks < batch - padding).int() * width).npu(), cmp_ratio=2)
+    expected, _ = dg.index_prolog_paged_mqa_logits_topk(**dict(args, latent=latent, index_k_cache=index))
+    tokens, actual = dg.mega_full_index_decode_c2(
+        **args, wkv=kv, wgate=gate, state_cache=actual_state, cmp_norm_weight=norm, start_pos=raw.npu(),
+        cmp_cos_sin_cache=trig, cmp_kv_cache=actual_main, state_block_table=owner.npu(),
+        valid_token_mask=live.npu(), decode_width=width)
+    for result, reference in [(actual_state, state), (actual_main, main), (actual, latent),
+                              (args["index_k_cache"], index), (tokens, expected)]:
+        torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)

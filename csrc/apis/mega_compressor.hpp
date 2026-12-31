@@ -28,7 +28,8 @@ static Prepared prepare(
     const OptionalTensor& state_block_table, const OptionalTensor& cu_seqlens,
     const OptionalTensor& seqused, const OptionalTensor& cu_compressed_seqlens,
     uint32_t cmp_ratio, float norm_eps, bool is_neox_style, const OptionalTensor& w_index, const OptionalTensor& index_out,
-    bool pooled_only, bool start_pos_is_cu_k, bool fixed_token_metadata, bool decode_pool_only) {
+    bool pooled_only, bool start_pos_is_cu_k, bool fixed_token_metadata, bool decode_pool_only,
+    bool grouped_rows = false) {
     const auto device = x.device();
     const bool meta = x.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1, "mega_compressor requires an NPU");
@@ -67,7 +68,8 @@ static Prepared prepare(
     if (wgate) check(*wgate, torch::kBFloat16, {dim, hidden});
     check(norm_weight, torch::kBFloat16, {dim});
     if (fixed_token_metadata) {
-        DJ_HOST_ASSERT(x.dim() == 3 && batch == 16 && tokens == 96 && hidden == 5120 &&
+        DJ_HOST_ASSERT(x.dim() == 3 && hidden == 5120 &&
+                       (grouped_rows ? batch == tokens : (batch == 16 && tokens == 96)) &&
                        cmp_ratio == 2 && wgate && state_cache && state_block_table &&
                        state_block_table->numel() == tokens && !cu_compressed_seqlens && seqused);
         check(start_pos, torch::kInt, {tokens});
@@ -198,7 +200,9 @@ static Prepared prepare(
         DJ_HOST_ASSERT(runtime->get_npu_arch() == 3510 && cores == 32 && a.ring_size > 6 && rotary_dim == 64 && !is_neox_style &&
                        (width == 288 || width == 528));
         // Value 2 keeps per-token block indexing and selects raw position + validity arrays.
-        a.blocks_per_token = 2;
+        // Grouped Decode uses one metadata entry per physical row. Only the
+        // first live row of a state block schedules its compression window.
+        a.blocks_per_token = grouped_rows ? 3 : 2;
     }
     if (decode_pool_only) {
         DJ_HOST_ASSERT(fixed_token_metadata && runtime->get_npu_arch() == 3510);

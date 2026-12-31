@@ -424,10 +424,10 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             asc_sync_pipe(PIPE_ALL);
             project_qw();
         }
-    } else if constexpr (T == 4096 || Mode == 4) {
+    } else if constexpr (T > 128 || Mode == 4) {
         // The four-way streaming prolog uses 240 KiB. Stage Q in eight-head
         // bands and use the 32-row K path to stay inside the SIMT UB budget.
-        if constexpr (T == 4096 && Mode != 4) {
+        if constexpr (T > 128 && Mode != 4) {
             ipqw::run<64, false, Store, 8>(
                 decode_ptr<bfloat16_t>(a.x), decode_ptr<float8_e4m3_t>(a.qr), decode_ptr<float8_e4m3_t>(a.wqb),
                 decode_ptr<bfloat16_t>(a.ww), decode_ptr<int16_t>(a.qr_sf), decode_ptr<int16_t>(a.wqb_sf),
@@ -450,7 +450,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             decode_ptr<uint8_t>(a.q_sf), decode_ptr<bfloat16_t>(a.w), decode_ptr<bfloat16_t>(kv.out),
             decode_ptr<bfloat16_t>(a.wk), decode_ptr<bfloat16_t>(a.gamma), decode_ptr<Pos>(kv.positions),
             decode_ptr<float>(a.trig), decode_ptr<int32_t>(kv.slots), decode_ptr<uint8_t>(a.cache),
-            nullptr, 96, 96, a.k_begin, a.scale, Page, a.pages, a.page_stride, 512, a.w_stride, a.trig_stride,
+            nullptr, T, T, a.k_begin, a.scale, Page, a.pages, a.page_stride, 512, a.w_stride, a.trig_stride,
             a.eps_hi, a.eps_lo);
     }
     // Only a contiguous band reads Q produced by the same core. Its Cube
@@ -509,7 +509,7 @@ __aicore__ inline void finish_fixed_index(const DecodeC2Args& a, bool released =
             }
         }
     } else if constexpr (CandidateBlock) {
-        static_assert((T == 96 || T == 4096) && Mode == 0);
+        static_assert((T <= 384 || T == 4096) && Mode == 0);
         // Keep logical token IDs and per-request block IDs in separate GM outputs.
         if constexpr (T == 4096 && Page == 64 && CandidateBlock == 16) {
             // Keep the complete score row on chip for the first overflow

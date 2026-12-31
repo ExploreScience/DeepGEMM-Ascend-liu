@@ -224,6 +224,11 @@ __aicore__ inline void project_and_store(
                     if (live == 32 && !(dest & 31u) && dest < max_slot && max_slot - dest >= 32 &&
                         page_size % 32 == 0 && trig_stride == Dr) {
                         const uint64_t start = uint64_t(pos.ptr()[0]);
+#if defined(DG_MFI_RAW_C2_POSITIONS)
+                        constexpr uint32_t rope_step = 2;
+#else
+                        constexpr uint32_t rope_step = 1;
+#endif
 #if defined(DG_G6_LINEAR)
                         const auto& aux = get_replicated_args<index_prolog::LinearIndexArgs>();
                         const auto* dst = mirror_rows.ptr();
@@ -236,10 +241,19 @@ __aicore__ inline void project_and_store(
 #if defined(DG_G6_LINEAR)
                             valid &= dst[i] == base_row + i;
 #endif
-                            ok &= (uint32_t(local.ptr()[i]) == dest + i) & (uint64_t(pos.ptr()[i]) == start + i);
+                            ok &= (uint32_t(local.ptr()[i]) == dest + i) & (uint64_t(pos.ptr()[i]) == start + i * rope_step);
                         }
                         if (ok) {
-                            asc_copy_gm2ub_align(table.ptr(), cos_sin + start * Dr, half * Dr * sizeof(float));
+                            if constexpr (rope_step == 2) {
+                                // RC3 stores angles in original-token coordinates. Gather
+                                // every other row in one DMA without reading beyond the last.
+                                constexpr uint32_t bytes = Dr * sizeof(float);
+                                asc_copy_gm2ub_align(table.ptr(), cos_sin + start * Dr, half, bytes,
+                                                     0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                                     rope_step * bytes, bytes);
+                            } else {
+                                asc_copy_gm2ub_align(table.ptr(), cos_sin + start * Dr, half * Dr * sizeof(float));
+                            }
                             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                             asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
                             linear = true;

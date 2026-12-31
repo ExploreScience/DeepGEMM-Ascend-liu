@@ -57,6 +57,12 @@ def test_nonpaged_mirror(dg, monkeypatch, path, kept):
 
     def fused(**inputs):
         dense, rows, slots = prepare(inputs)
+        if path == "prefill_c1":
+            # RC3 supplies the very same offset tensor for both read-only roles.
+            inputs["indices"] = dense["dense_starts"]
+            shifted = torch.cat((inputs["indices"], inputs["indices"][:1]))
+            with pytest.raises((RuntimeError, ValueError)):
+                op(**dict(inputs, indices=shifted[:-1]), **dict(dense, dense_starts=shifted[1:]))
         # Page zero cannot describe the randomized history. Slot writes still
         # use physical addresses, while all MQA reads must use the mirror.
         inputs["block_table"] = torch.zeros_like(inputs["block_table"])

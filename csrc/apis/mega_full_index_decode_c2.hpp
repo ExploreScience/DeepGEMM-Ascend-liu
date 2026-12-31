@@ -25,8 +25,12 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
             DJ_HOST_ASSERT(v.device() == qr.device() && v.is_contiguous());
             for (const auto* src : {&index_k_cache, &block_table, &context_lens, &indices, &slots,
                                     &positions, &x, &qr, &latent, &wk, &wqb, &ww, &norm_weight,
-                                    &cos_sin_cache, &descale_qr, &descale_wqb, &rope_sin, &rope_cos})
-                DJ_HOST_ASSERT(!v.is_alias_of(*src));
+                                    &cos_sin_cache, &descale_qr, &descale_wqb, &rope_sin, &rope_cos}) {
+                // DeepInfer uses one request-major offset vector for both read-only
+                // inputs. No other overlap (including shifted views) is permitted.
+                if (&v != &starts || src != &indices || !starts.is_same(indices))
+                    DJ_HOST_ASSERT(!v.is_alias_of(*src));
+            }
             DJ_HOST_ASSERT(!candidate_blocks || !v.is_alias_of(*candidate_blocks));
             for (const auto& other : *linear)
                 DJ_HOST_ASSERT(&other == &v || !v.is_alias_of(other));
@@ -96,7 +100,7 @@ static std::pair<torch::Tensor, torch::Tensor> paged_topk_impl(
             DJ_HOST_ASSERT(fixed_ratio == 1 && max_context_len <= 16640u * candidate_block_size);
         }
         DJ_HOST_ASSERT((fixed_ratio == 1 && candidate_blocks && s == 4096 && t < s) ||
-                       (t == 96 && s == 96 && schedule.rows && schedule.rows <= 8) ||
+                       (s == t && t <= 384 && schedule.rows && (schedule.rows <= 8 || schedule.rows == 32)) ||
                        (t == 4096 && fixed_ratio && s * fixed_ratio == t));
         launch_decode_c2(*compressor, a, wqb, ww, wk, norm_weight, cos_sin_cache, index_k_cache,
                          context_lens, block_table, indices, tokens, schedule, nz, is_neox, page, block_topk ? 0u : mode,
@@ -133,9 +137,14 @@ static std::pair<torch::Tensor, torch::Tensor> decode_c2(
     const torch::Tensor& state_block_table, const torch::Tensor& valid_token_mask, float norm_eps,
     float softmax_scale, double eps, bool is_neox, const torch::Tensor& context_lens,
     const torch::Tensor& block_table, uint32_t max_context_len, const torch::Tensor& indices,
-    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta, const LinearCache& linear) {
-    DJ_HOST_ASSERT(x.sizes() == at::IntArrayRef({96, 5120}) && x.is_contiguous() &&
-                   qr.dim() == 2 && qr.size(0) == 96 && topk == 512);
+    uint32_t topk, const std::optional<torch::Tensor>& schedule_meta, const LinearCache& linear,
+    uint32_t decode_width) {
+    DJ_HOST_ASSERT(x.dim() == 2 && x.size(1) == 5120 && x.is_contiguous() &&
+                   qr.dim() == 2 && qr.size(0) == x.size(0) && topk == 512);
+    const auto t = x.size(0);
+    const bool general = t != 96 || decode_width != 6;
+    DJ_HOST_ASSERT(decode_width == 4 || decode_width == 6);
+    DJ_HOST_ASSERT(!general || (!linear && t >= 32 && t <= 384 && t % 4 == 0));
     DJ_HOST_ASSERT(cmp_kv_cache.dim() == 4 && cmp_kv_cache.size(3) == 288 &&
                    index_k_cache.dim() == 4 && cmp_kv_cache.size(1) == index_k_cache.size(1) &&
                    cmp_kv_cache.size(0) == index_k_cache.size(0),
@@ -154,9 +163,9 @@ static std::pair<torch::Tensor, torch::Tensor> decode_c2(
         DJ_HOST_ASSERT(!schedule_meta || !dst->is_alias_of(*schedule_meta));
     }
     const auto cmp = mega_compressor::prepare(
-        x.view({16, 6, 5120}), wkv, wgate, state_cache, cmp_norm_weight, start_pos, positions,
+        general ? x.view({t, 1, 5120}) : x.view({16, 6, 5120}), wkv, wgate, state_cache, cmp_norm_weight, start_pos, positions,
         slots, cmp_cos_sin_cache, cmp_kv_cache, state_block_table, std::nullopt, valid_token_mask,
-        std::nullopt, 2, norm_eps, false, std::nullopt, std::nullopt, false, false, true, false);
+        std::nullopt, 2, norm_eps, false, std::nullopt, std::nullopt, false, false, true, false, general);
     const auto result = paged_topk_impl(
         x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, cmp.output, wk, norm_weight,
         positions, cos_sin_cache, slots, index_k_cache, softmax_scale, eps, is_neox, context_lens,
@@ -186,8 +195,10 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
     const auto& source = kv_hidden ? *kv_hidden : x;
     DJ_HOST_ASSERT(source.device() == x.device() &&
                    source.scalar_type() == x.scalar_type() && source.is_contiguous());
-    constexpr int t = Prefill ? 4096 : 96;
-    constexpr int rows = t / Ratio;
+    DJ_HOST_ASSERT(x.dim() == 2);
+    const auto t = Prefill ? 4096 : x.size(0);
+    DJ_HOST_ASSERT(Prefill || t == 96 || (!linear && t >= 32 && t <= 384 && t % 4 == 0));
+    const auto rows = t / Ratio;
     static_assert(Prefill || Ratio == 1);
     // YOCO retains the complete KV chunk but only the suffix queries per request.
     // The input to Q/W is already compact. Never infer the phase from its length.
@@ -248,7 +259,7 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_fixed_impl(
     }
     const auto starts = Prefill && Ratio == 1 ? cu_seqlens->narrow(0, 0, cu_seqlens->numel() - 1) : *start_pos;
     const auto cmp = mega_compressor::prepare(
-        Prefill ? source : source.view({96, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
+        Prefill ? source : source.view({t, 1, 5120}), wkv, wgate, state_cache, cmp_norm_weight, starts, positions,
         slots, cmp_cos_sin_cache, cmp_kv_cache, state_block_table, cu_seqlens, std::nullopt,
         Ratio == 1 ? cu_seqlens : cu_compressed_seqlens, Ratio, norm_eps, false, std::nullopt, std::nullopt,
         false, Ratio == 2, false, false);
@@ -311,12 +322,17 @@ static std::pair<torch::Tensor, torch::Tensor> full_index_dense(
 
 static void register_decode_c2(pybind11::module_& m) {
     namespace py = pybind11;
+    m.attr("mega_full_index_rc3_decode") = true;
+    m.attr("mega_full_index_shared_offsets") = true;
     m.attr("mega_full_index_shared_pages") = true;
     m.def("mega_full_index_decode_c2", &decode_c2, R"doc(
 Fixed NextN C2 + index K/QW + paged MQA + sorted TopK on Ascend 950 (32 Cubes).
 Returns (logical_topk_indices, pre_rope_kv). Updates state_cache, cmp_kv_cache
-and index_k_cache in place. x is contiguous BF16 [96,5120] in 16 groups of six.
-Within each group validity is uniform, positions consecutive, state block constant.
+and index_k_cache in place. x is contiguous BF16 [T,5120]. The default
+96-row path expects 16 groups of six rows each, including whole padding groups.
+For other paged shapes use decode_width=4 or 6, 32<=T<=384 and T divisible by 4.
+Live rows of each request must be consecutive with a unique state block, consecutive
+positions and at most decode_width rows. Padded rows have valid_token_mask=False.
 Use -1 slots on non-emitting or padded rows. Both caches use the same physical
 slots. positions is compressed RoPE metadata, start_pos is raw token positions.
 Main RoPE is interleaved 64. is_neox applies only to the index path.
@@ -329,7 +345,7 @@ Main RoPE is interleaved 64. is_neox applies only to the index path.
           py::arg("valid_token_mask"), py::arg("norm_eps") = 1e-6f, py::arg("softmax_scale"),
           py::arg("eps"), py::arg("is_neox") = false, py::arg("context_lens"), py::arg("block_table"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk") = 512,
-          py::arg("schedule_meta") = py::none(), py::arg("_linear") = py::none());
+          py::arg("schedule_meta") = py::none(), py::arg("_linear") = py::none(), py::arg("decode_width") = 6);
     m.attr("mega_full_index_decode_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_candidates") = true;
     m.attr("mega_full_index_prefill_c1_yoco") = true;

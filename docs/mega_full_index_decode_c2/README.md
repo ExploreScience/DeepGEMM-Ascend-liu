@@ -1,4 +1,4 @@
-# Mega Full Index Decode C2 V2.3
+# Mega Full Index Decode C2
 
 `deep_gemm.mega_full_index_decode_c2` combines fixed NextN C2 compression,
 index K, index Q/W, paged MQA logits and sorted TopK in one mixed kernel
@@ -6,6 +6,16 @@ on Ascend 950 with 32 Cube and 64 Vector cores. It has its own JIT entry.
 This path targets dense layers that produce both main and index KV from
 the same batch. Keep the existing path for shared KV, candidate blocks,
 sparse attention, variable verification lengths and unsupported shapes. See [fixed five-way paths](../mega_full_index_fixed/README.md) for C1 and Prefill.
+
+## RC3 paged Decode
+
+Use the engine's fixed draft count plus one for the decode_width keyword.
+The paged C1 and C2 paths accept a physical row count T from 32 to 384
+in multiples of four. T includes graph padding. The specialized C2 path
+is retained for T=96 with decode_width=6. Other paged C2 shapes use the
+grouped entry with one state owner per live request. Each request occupies
+a contiguous run of at most decode_width rows with consecutive positions.
+The separate non-paged Decode entry still requires the original 96-row shape.
 
 ## Input contract
 
@@ -16,12 +26,13 @@ Pass the following compressor arguments in the same call.
 
 | Argument | Contract |
 | --- | --- |
-| `x` | Shared contiguous BF16 [96, 5120] in 16 groups of 6 consecutive rows |
+| `x` | Shared contiguous BF16 [T, 5120] |
+| decode_width | 4 or 6 (default 6). T=96 with width 6 requires 16 groups of six, including whole padding groups |
 | `wkv`, `wgate` | Separate contiguous BF16 [512, 5120] projections |
 | `cmp_norm_weight`, `norm_eps` | BF16 [512] and main RMSNorm epsilon |
 | `state_cache` | FP32 ring with more than six entries per block. DeepInfer layout [blocks, ring, 2, 512] stores gate first |
-| `start_pos`, `valid_token_mask`, `state_block_table` | Raw positions int32 [96], validity bool [96], block IDs int32 [96] |
-| `positions`, `slots` | Compressed RoPE positions int32 or int64 [96] and physical slots int32 [96] shared by the two caches |
+| `start_pos`, `valid_token_mask`, `state_block_table` | Raw positions int32 [T], validity bool [T], block IDs int32 [T] |
+| `positions`, `slots` | Compressed RoPE positions int32 or int64 [T] and physical slots int32 [T] shared by the two caches |
 | `cmp_cos_sin_cache` | Main interleaved RoPE table FP32 [N, 64] |
 | `cmp_kv_cache` | Main uint8 [pages, page, 1, 288] with the same physical mapping as the index cache [pages, page, 1, 68] |
 
@@ -38,8 +49,8 @@ page tables.
 
 ## Outputs and scheduling
 
-The function returns `(logical_topk_indices, pre_rope_kv)`, int32 [96, 512]
-and BF16 [96, 512]. Padding uses INT_MAX. It updates the state ring, main
+The function returns `(logical_topk_indices, pre_rope_kv)`, int32 [T, 512]
+and BF16 [T, 512]. Padding uses INT_MAX. It updates the state ring, main
 KV cache and index K cache in place. Logical indices still need the model's
 usual slot conversion.
 
